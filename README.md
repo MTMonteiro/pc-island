@@ -31,22 +31,17 @@ processador, medidos no PC em que foi desenvolvida.
 
 ## Instalar
 
-Ainda não há um executável pronto para baixar, então é preciso compilar. Você precisa do Windows de 64 bits, do
-[Git](https://git-scm.com/downloads/win) e do [Rust](https://rustup.rs), que na instalação também pede as ferramentas
-de C++ do Visual Studio.
+1. Baixe o [pc-island.exe](https://github.com/MTMonteiro/pc-island/releases/latest/download/pc-island.exe).
+2. Coloque o arquivo na pasta em que ele vai ficar. Se mudar de pasta depois, ligue de novo o início automático.
+3. Abra. Não há instalador, e ele não pede administrador.
 
-No PowerShell, em uma pasta do disco do Windows (não dentro do WSL):
+O programa ainda não tem assinatura digital, então o Windows pode mostrar "O Windows protegeu o computador". Para
+continuar, clique em **Mais informações** e em **Executar assim mesmo**. Se preferir não confiar em um executável
+pronto, [compile você mesmo](#compilar).
 
-```powershell
-git clone https://github.com/MTMonteiro/pc-island.git
-cd pc-island\app
-cargo build --release
-```
+Para abrir junto com o PC, clique na engrenagem e ligue **Iniciar com o Windows**.
 
-O programa fica em `target\release\pc-island.exe`. Copie para a pasta em que ele vai ficar e abra. Ele não tem
-instalador e não pede administrador. Para abrir junto com o PC, clique na engrenagem e ligue **Iniciar com o Windows**.
-
-Até agora, só foi testado no Windows 11.
+Precisa do Windows de 64 bits. Até agora, só foi testado no Windows 11.
 
 ## Volume por aba
 
@@ -71,6 +66,19 @@ próprio PC, e não envia nada para a internet.
 | `Ctrl+Alt+F11` | Libera memória |
 
 Dá para trocar os três na engrenagem.
+
+## Compilar
+
+Você precisa do [Git](https://git-scm.com/downloads/win) e do [Rust](https://rustup.rs), que na instalação também pede
+as ferramentas de C++ do Visual Studio. No PowerShell, em uma pasta do disco do Windows (não dentro do WSL):
+
+```powershell
+git clone https://github.com/MTMonteiro/pc-island.git
+cd pc-island\app
+cargo build --release
+```
+
+O programa fica em `target\release\pc-island.exe`.
 
 ## Para desenvolver
 
