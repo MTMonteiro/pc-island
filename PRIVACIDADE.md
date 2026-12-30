@@ -32,6 +32,8 @@ inclusive os requisitos de uso limitado.
 - **Uso do PC, som, microfone e câmera:** o programa vê quais apps usam cada coisa, mas não grava áudio nem imagem.
 - **Claude Code:** se você ligar os avisos, a ilha recebe das sessões o nome do projeto, o título e o começo da última
   resposta. Isso fica só na memória e some quando a ilha fecha.
+- **Serviços abertos:** se você ligar, a ilha lê quais programas esperam conexões e a linha de comando deles, só para dar
+  um nome a cada um. A linha de comando não aparece na tela nem é guardada.
 - **Internet:** a única conexão é com o GitHub, uma vez por dia, para saber se há versão nova. O GitHub recebe o que
   qualquer site recebe, como o seu endereço IP. Dá para desligar na engrenagem.
 - **Preferências:** ficam em `%APPDATA%\pc-island\config.txt`.

@@ -15,6 +15,7 @@ mod midia;
 mod posicao;
 mod processos;
 mod sensores;
+mod servicos;
 mod som;
 mod tema;
 mod trabalho;
@@ -58,16 +59,20 @@ const T_FORA: usize = 6;
 const T_ABA: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Vista { Repouso, Alerta, Aberta, Som, Foco, Claude, Editor, Mostrar, Tema, Guia }
+pub enum Vista { Repouso, Alerta, Aberta, Som, Foco, Claude, Servicos, Editor, Mostrar, Tema, Guia }
 impl Vista { pub fn grande(self) -> bool { !matches!(self, Vista::Repouso | Vista::Alerta) } }
 /// As abas do topo, na ordem em que aparecem. Tela nova: uma `Vista`, o desenho dela e uma linha aqui.
-pub const TELAS: &[(Vista, &str)] = &[(Vista::Aberta, "Uso"), (Vista::Som, "Som"), (Vista::Foco, "Foco"), (Vista::Claude, "Claude")];
-/// A aba do Claude, a última, só existe para quem ligou os avisos.
+pub const TELAS: &[(Vista, &str)] = &[(Vista::Aberta, "Uso"), (Vista::Som, "Som"), (Vista::Foco, "Foco"), (Vista::Claude, "Claude"), (Vista::Servicos, "Serviços")];
+/// Estas duas abas só existem para quem as ligou na engrenagem.
 static COM_CLAUDE: AtomicBool = AtomicBool::new(false);
+static COM_SERVICOS: AtomicBool = AtomicBool::new(false);
 /// As abas da engrenagem.
 pub const AJUSTES: &[(Vista, &str)] = &[(Vista::Editor, "Geral"), (Vista::Mostrar, "Mostrar"), (Vista::Tema, "Aparência")];
 /// As abas que aparecem numa vista; vazio se ela não tem nenhuma.
-pub fn faixa(v: Vista) -> &'static [(Vista, &'static str)] { [if COM_CLAUDE.load(Relaxed) { TELAS } else { &TELAS[..TELAS.len() - 1] }, AJUSTES].into_iter().find(|f| f.iter().any(|t| t.0 == v)).unwrap_or(&[]) }
+pub fn faixa(v: Vista) -> Vec<(Vista, &'static str)> {
+    let ha = |t: &&(Vista, &str)| match t.0 { Vista::Claude => COM_CLAUDE.load(Relaxed), Vista::Servicos => COM_SERVICOS.load(Relaxed), _ => true };
+    [TELAS, AJUSTES].into_iter().find(|f| f.iter().any(|t| t.0 == v)).unwrap_or(&[]).iter().filter(ha).copied().collect()
+}
 pub enum Wsl { Lendo, Ligado(f32), Parado, Ocupado(&'static str) }
 /// Em que pé está a busca por uma versão nova.
 pub enum Versao { Nada, Procurando, Nova(atualiza::Nova), Baixando(atualiza::Nova) }
@@ -84,7 +89,7 @@ impl Anim {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic, Claude(u32), Versao, Atualizada }
+pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic, Claude(u32), Versao, Atualizada, Servico }
 /// O aviso que faz a ilha crescer sozinha.
 #[derive(Default)]
 pub struct Alerta { pub titulo: String, pub texto: String, pub tipo: TipoAlerta }
@@ -98,6 +103,7 @@ impl Alerta {
             TipoAlerta::Lembrete(_) => vec![("Ok", Acao::AvisoOk, true), ("Adiar 5 min", Acao::AvisoAdia, false)],
             TipoAlerta::Mic | TipoAlerta::Atualizada => vec![],
             TipoAlerta::Claude(n) => vec![("Abrir", Acao::ClaudeVai(n), true)],
+            TipoAlerta::Servico => vec![("Ver", Acao::Aba(Vista::Servicos), true), ("Ok", Acao::AvisoOk, false)],
             TipoAlerta::Versao => vec![("Atualizar", Acao::Atualiza, true), ("Depois", Acao::AvisoOk, false)],
             TipoAlerta::FimFoco => vec![("Ok", Acao::AvisoOk, true)],
             TipoAlerta::FimPausa => vec![("Começar", Acao::AvisoComeca, true), ("Depois", Acao::AvisoOk, false)],
@@ -139,6 +145,9 @@ pub struct App {
     cheia_ha: u32, auto_em: Option<Instant>, auto_espera: bool,
     /// Atalho que está sendo gravado, e quais o Windows recusou.
     grava: Option<i32>, atalho_ruim: [bool; 3],
+    /// Serviços abertos: a última leitura, quando foi pedida e se ainda não voltou; os esquecidos; o que está para ser
+    /// encerrado; e se os que não são da pessoa também aparecem.
+    servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize,
     claude: claude::Sessoes, versao: Versao, procura_em: Instant,
     /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
     frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
@@ -177,7 +186,7 @@ impl App {
         let fixo = |c: &String| !["midia", "uso"].contains(&c.as_str()) && (aberta || c != "apps");
         self.mostra(aberta, i) && fixo(&self.itens[i].chave) && if aberta { &self.cfg.aberta } else { &self.cfg.repouso }.iter().filter(|c| fixo(c)).count() == 1
     }
-    fn tem_wsl(&self) -> bool { self.distro.is_some() }
+    pub fn tem_wsl(&self) -> bool { self.distro.is_some() }
     fn wsl_gb(&self) -> Option<f32> { if let Wsl::Ligado(g) = self.wsl { Some(g) } else { None } }
     fn valor(&self, i: usize) -> f32 { match i { 0 => self.tot.cpu, 1 => self.tot.mem, i => self.gpus.get(i - 2).map_or(0.0, |g| g.uso) } }
     fn por(&self) -> Por { match self.rec { 0 => Por::Cpu, 1 => Por::Mem, i => Por::Gpu(self.gpus[i - 2].luid) } }
@@ -228,6 +237,36 @@ impl App {
         self.redesenha(hwnd);
     }
 
+    /// Com a tela aberta, lê a cada poucos segundos; fechada, só faz a ronda dos esquecidos.
+    fn le_servicos(&mut self) {
+        if !self.cfg.servicos || self.serv_lendo && self.serv_em.is_some_and(|t| t.elapsed().as_secs() < 40) { return }
+        let ronda = Instant::now() >= self.serv_ronda;
+        if !ronda && (self.vista != Vista::Servicos || self.serv_em.is_some_and(|t| t.elapsed().as_secs() < 4)) { return }
+        self.serv_em = Some(Instant::now());
+        self.serv_lendo = true;
+        servicos::le(&self.saida);
+    }
+    fn chegaram_servicos(&mut self, l: servicos::Lido) {
+        self.serv_lendo = false;
+        if Instant::now() >= self.serv_ronda {
+            self.serv_ronda = Instant::now() + servicos::RONDA;
+            let novos = self.vigia_serv.ronda(&l.v);
+            if let Some(s) = novos.first() {
+                let titulo = if novos.len() == 1 { format!("{} esquecido?", s.nome) } else { format!("{} serviços esquecidos?", novos.len()) };
+                self.fila.retain(|a| a.tipo != TipoAlerta::Servico);
+                self.fila.push(Alerta { titulo: claude::corta(&titulo, 40), texto: format!("Porta {}, sem uso há 3 h", s.portas[0]), tipo: TipoAlerta::Servico });
+            }
+        }
+        self.vigia_serv.usados(&l.v);
+        self.muda_tamanho(|a| {
+            a.servicos = l;
+            if !a.servicos.v.iter().any(|s| Some(s.chave()) == a.conf_serv) { a.conf_serv = None }
+            a.rola_serv = a.rola_serv.min(a.servicos_a_vista().len().saturating_sub(desenho::SERV_MAX));
+        });
+    }
+    /// Os da pessoa e, se ela pediu, os outros.
+    pub fn servicos_a_vista(&self) -> Vec<&servicos::Servico> { self.servicos.v.iter().filter(|s| s.meu || self.serv_todos).collect() }
+
     fn procura_versao(&mut self) {
         if !self.cfg.versoes || som::SO.is_some() || self.jogando() || Instant::now() < self.procura_em || !matches!(self.versao, Versao::Nada) { return }
         self.procura_em = Instant::now() + Duration::from_secs(24 * 3600);
@@ -259,7 +298,9 @@ impl App {
         self.anim = self.animar.then(|| Anim { de, ini: Instant::now(), troca: !entre_telas });
         self.conf = None;
         self.conf_wsl = false;
+        self.conf_serv = None;
         self.sob = None;
+        if v == Vista::Servicos { self.serv_em = None; self.rola_serv = 0; self.le_servicos() }
         let abre = v.grande();
         unsafe {
             let _ = KillTimer(Some(hwnd), T_ALERTA);
@@ -291,6 +332,7 @@ impl App {
         self.tique_foco();
         self.olha_a_frente();
         self.procura_versao();
+        self.le_servicos();
         if self.vista == Vista::Repouso {
             if std::mem::take(&mut self.apara) {
                 // Já fechada há uns segundos: devolve ao Windows os caches de texto e desenho.
@@ -419,6 +461,7 @@ impl App {
                         None => if pediu { self.avisa(hwnd, "Não consegui falar com o GitHub".into()) } else { self.procura_em = Instant::now() + Duration::from_secs(3600) },
                     }
                 }
+                Evento::Servicos(l) => self.chegaram_servicos(l),
                 Evento::Trocou(Ok(())) => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
                 Evento::Trocou(Err(m)) => {
                     if let Versao::Baixando(n) = std::mem::replace(&mut self.versao, Versao::Nada) { self.versao = Versao::Nova(n) }
@@ -492,6 +535,20 @@ impl App {
             },
             Acao::ClaudeVai(n) => { if !self.claude.abre(n) { self.avisa(hwnd, "Não achei a janela dessa sessão".into()) } return self.vai(hwnd, Vista::Repouso) }
             Acao::Claude => { let liga = !self.tem_claude(); self.avisa(hwnd, if liga { "Ligando os avisos…" } else { "Desligando os avisos…" }.into()); claude::muda(&self.saida, liga) }
+            Acao::Servicos => {
+                self.cfg.servicos = !self.cfg.servicos;
+                self.cfg.salva();
+                COM_SERVICOS.store(self.cfg.servicos, Relaxed);
+                if !self.cfg.servicos { (self.servicos, self.vigia_serv, self.serv_em) = Default::default(); if self.ultima_vista == Vista::Servicos { self.ultima_vista = Vista::Aberta } }
+            }
+            Acao::ServAbre(p) => { if som::SO.is_none() { unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(format!("http://localhost:{p}")), None, None, SW_SHOWNORMAL); } } return self.vai(hwnd, Vista::Repouso) }
+            Acao::ServPara(pid, wsl) => self.conf_serv = self.servicos.v.iter().find(|s| s.pid == pid && (s.lado == servicos::Lado::Wsl) == wsl).map(|s| s.chave()),
+            Acao::ServConfirma => if let Some(x) = self.conf_serv.take().and_then(|k| self.servicos.v.iter().find(|s| s.chave() == k)).cloned() {
+                self.avisa(hwnd, format!("Encerrando {}…", x.nome));
+                servicos::encerra(&self.saida, x);
+            },
+            Acao::ServCancela => self.conf_serv = None,
+            Acao::ServTodos => self.muda_tamanho(|a| { a.serv_todos = !a.serv_todos; a.rola_serv = 0 }),
             Acao::Jogo => { self.cfg.jogo = !self.cfg.jogo; self.cfg.salva() }
             Acao::Versoes => { self.cfg.versoes = !self.cfg.versoes; self.cfg.salva() }
             Acao::Procura => { self.versao = Versao::Procurando; atualiza::procura(&self.saida, true) }
@@ -859,6 +916,11 @@ impl App {
     /// Roda do mouse: rola a lista quando ela não cabe; senão, muda o volume do controle sob o cursor.
     fn roda(&mut self, hwnd: HWND, passos: f32) {
         if let Some(Acao::Passo(c, _)) = self.zona().map(|z| self.zonas[z].1) { self.passo_de(c, passos.signum() as i32); return self.redesenha(hwnd) }
+        if self.vista == Vista::Servicos {
+            let fim = self.servicos_a_vista().len().saturating_sub(desenho::SERV_MAX) as f32;
+            self.rola_serv = (self.rola_serv as f32 - passos.signum() * passos.abs().ceil()).clamp(0.0, fim) as usize;
+            return self.redesenha(hwnd);
+        }
         if self.vista != Vista::Som { return }
         match self.zona().map(|z| self.zonas[z].1) {
             Some(Acao::Pct(i)) if i < 2 || self.linhas_som.len() <= desenho::SOM_MAX => if let Some((_, v)) = self.canal(i) { self.poe_pct(i, v.pct + passos * 4.0) },
@@ -1074,6 +1136,7 @@ fn main() -> Result<()> {
         let cfg = Config::le(&itens);
         let tela = posicao::acha(&cfg.pos).no_tamanho(cfg.tamanho);
         COM_CLAUDE.store(!cfg.claude.is_empty(), Relaxed);
+        COM_SERVICOS.store(cfg.servicos, Relaxed);
         // O programa mudou de pasta: os ganchos ainda chamam o lugar antigo.
         if !cfg.claude.is_empty() && std::env::current_exe().is_ok_and(|e| !e.display().to_string().eq_ignore_ascii_case(&cfg.claude)) { claude::muda(&saida, true) }
         let trocou = args.get(1).is_some_and(|a| a == "--troca");
@@ -1086,6 +1149,7 @@ fn main() -> Result<()> {
             rec: 1, linhas: Vec::new(), procs: 0, lendo: false, aviso: String::new(),
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
             alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
+            servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0,
             claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,

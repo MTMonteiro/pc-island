@@ -33,6 +33,13 @@ processador, medidos no PC em que foi desenvolvida.
 
 <img src="imagens/claude.png" width="366" alt="Lista de sessões do Claude Code na ilha">
 
+**Serviços abertos, para quem programa**
+- Mostra os servidores e bancos que estão rodando no Windows, no WSL e no Docker, com a porta, o projeto e há quanto tempo.
+- Diz quais foram abertos pelo Claude, e avisa quando um deles fica três horas sem uso.
+- Abre no navegador ou encerra com um clique.
+
+<img src="imagens/servicos.png" width="366" alt="Lista de serviços abertos na ilha, com botões para abrir e encerrar">
+
 **Do seu jeito**
 - Arraste a ilha para qualquer borda. Nas laterais, ela fica na vertical.
 - Escolha o que aparece, a transparência, o tamanho, os cantos, um dos 8 temas e a cor de destaque.
@@ -77,6 +84,14 @@ Windows e no WSL, sem mexer no que já está lá, e guarda uma cópia do arquivo
 Desmarcar tira os ganchos. Para incluir o WSL, ele precisa estar ligado na hora de marcar.
 
 Sessões que já estavam abertas costumam pegar a mudança sozinhas; se alguma não avisar, abra de novo.
+
+## Serviços abertos
+
+Clique na engrenagem e marque **Serviços abertos, para quem programa**. A ilha separa o que é seu do que é do Windows, de
+apps instalados e de ferramentas como editores; **Mostrar todos** exibe o resto, sem o botão de encerrar.
+
+Só entram programas que esperam conexões em alguma porta. Um processo sem porta, como um `watch` de testes, não aparece.
+A ilha nunca liga o WSL para procurar.
 
 ## Atalhos
 

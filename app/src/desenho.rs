@@ -7,6 +7,7 @@ use crate::posicao::{lado, presa, Lado, Presa};
 use crate::tema::*;
 use crate::trabalho::Por;
 use crate::claude::Estado;
+use crate::servicos::{tempo, Lado as De, Parar};
 use crate::{num, App, TipoAlerta, Versao, Vista, Wsl, HIST, TELAS, faixa};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -28,14 +29,14 @@ const USO: f32 = 40.0; const REDE: f32 = 34.0; const DESCANSO: f32 = 42.0; const
 const FEITO: &str = "\u{E73E}"; const PERGUNTA: &str = "\u{E9CE}"; const ERRO: &str = "\u{E7BA}";
 const CAMERA: &str = "\u{E722}"; const TRABALHA: &str = "\u{E895}"; const VOLTA: &str = "\u{E892}"; const TOCA: &str = "\u{E768}"; const PARA: &str = "\u{E769}"; const PULA: &str = "\u{E893}";
 const PONTA: f32 = 74.0; const PASSO: f32 = 60.0;
-const CLAUDE: f32 = 52.0; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
+const CLAUDE: f32 = 52.0; pub const SERV_MAX: usize = 7; const PORTA: f32 = 66.0; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
 const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str = "\u{E720}"; const SEM_MIC: &str = "\u{F781}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    ClaudeVai(u32), Claude, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -252,10 +253,11 @@ impl App {
             }
             Vista::Som => (LARG, self.alt_som()),
             Vista::Foco => (LARG, self.alt_foco()),
+            Vista::Servicos => (LARG, ABAS + CLAUDE * self.servicos_a_vista().len().clamp(1, SERV_MAX) as f32 + 42.0),
             Vista::Claude => (LARG, ABAS + CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32),
             Vista::Guia => (LARG, 44.0 + 42.0 + PASSO * 3.0 + 50.0),
             Vista::Mostrar => (LARG, ABAS + 8.0 + 31.0 * (self.itens.len() + 1) as f32 + 8.0 + 48.0),
-            Vista::Editor => (LARG, ABAS + 39.0 * 12.0 + 48.0),
+            Vista::Editor => (LARG, ABAS + 39.0 * 13.0 + 48.0),
             Vista::Tema => (LARG, ABAS + 34.0 + 106.0 + 40.0 + 101.0 + 120.0 + 48.0),
         }
     }
@@ -378,6 +380,7 @@ impl App {
                 Vista::Tema => self.d_tema(&mut q),
                 Vista::Foco => self.d_foco(&mut q),
                 Vista::Claude => self.d_claude(&mut q),
+                Vista::Servicos => self.d_servicos(&mut q),
                 Vista::Guia => self.d_guia(&mut q),
             }
             let mut z = solta(&mut q, dy);
@@ -450,7 +453,7 @@ impl App {
     fn d_alerta(&self, q: &mut Quadro, w: f32) {
         let a = q.d.larg(&self.alerta.titulo, F::N15);
         q.texto(&self.alerta.titulo, F::N15, ret(17.0, 1.0, 20.0 + a, 41.0), AREIA, Em::Esq);
-        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
+        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
         let mut fim = w - 6.0;
         for (s, acao, forte) in self.alerta.botoes() {
             let l = q.d.larg(s, F::T13) + 28.0;
@@ -562,6 +565,50 @@ impl App {
         }
         let e = q.botao(LARG - 14.0, m, "Pronto", true, Some(Acao::LembFim));
         q.botao(e, m, "Apagar", false, Some(Acao::LembApaga));
+    }
+
+    fn d_servicos(&self, q: &mut Quadro) {
+        let v = self.servicos_a_vista();
+        if v.is_empty() {
+            let lendo = self.servicos.wsl.is_none() && self.servicos.v.is_empty();
+            q.texto(if lendo { "Procurando…" } else { "Nenhum serviço seu aberto" }, F::T13, ret(14.0, 6.0, LARG - 14.0, 28.0), AREIA, Em::Esq);
+            q.texto("Servidores e bancos que você ou uma IA deixar ligados aparecem aqui", F::T12, ret(14.0, 26.0, LARG - 14.0, 46.0), NEVOA, Em::Esq);
+        }
+        let n = v.len().clamp(1, SERV_MAX);
+        for (i, s) in v.iter().skip(self.rola_serv).take(SERV_MAX).enumerate() {
+            let y = i as f32 * CLAUDE;
+            let r = ret(0.0, y, LARG, y + CLAUDE);
+            if i > 0 { q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0) }
+            if q.sob(&r) { q.caixa(ret(0.0, y + 1.0, LARG, y + CLAUDE), REALCE, q.alfa) }
+            let m = y + CLAUDE / 2.0;
+            if self.conf_serv == Some(s.chave()) {
+                let e = q.botao(LARG - 8.0, m, "Encerrar", true, Some(Acao::ServConfirma));
+                let e = q.botao(e, m, "Cancelar", false, Some(Acao::ServCancela));
+                q.texto(&format!("Encerrar {}?", s.nome), F::T13, ret(14.0, y, e, y + CLAUDE), AREIA, Em::Esq);
+                continue;
+            }
+            let mut e = LARG - 14.0;
+            if s.meu {
+                e = LARG - 8.0;
+                if s.parar != Parar::Nao { e = q.botao(e, m, "Encerrar", false, Some(Acao::ServPara(s.pid, s.lado == De::Wsl))) }
+                if !s.banco { e = q.botao(e, m, "Abrir", false, Some(Acao::ServAbre(s.portas[0]))) }
+            }
+            q.texto(&s.portas[0].to_string(), F::N15, ret(14.0, y + 1.0, PORTA, y + CLAUDE), if s.conexoes > 0 { ESPUMA } else { NEVOA }, Em::Esq);
+            q.texto(&s.nome, F::T13, ret(PORTA, y + 6.0, e, y + 28.0), AREIA, Em::Esq);
+            let lado = if s.lado == De::Wsl { "WSL" } else { "Windows" };
+            let uso = if let Some(p) = self.vigia_serv.parado_ha(s) { format!("Sem uso há {}", tempo(p.as_secs())) } else if s.nasceu == 0 { String::new() } else if s.segundos < 60 { "Aberto agora".into() } else { format!("Aberto há {}", tempo(s.segundos)) };
+            let quem = match (s.claude, self.vigia_serv.parado_ha(s)) { (true, Some(_)) => ", aberto pelo Claude", (true, None) => " pelo Claude", _ => "" };
+            let rede = if s.rede && s.meu { "visível na rede" } else { "" };
+            let partes = [&format!("{uso}{quem}"), lado, s.que.as_str(), rede].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+            q.texto(&partes, F::T12, ret(PORTA, y + 25.0, e, y + 45.0), NEVOA, Em::Esq);
+        }
+        let y = n as f32 * CLAUDE;
+        q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
+        let outros = self.servicos.v.iter().filter(|s| !s.meu).count();
+        let e = if outros > 0 { q.botao(LARG - 8.0, y + 21.0, if self.serv_todos { "Só os meus" } else { "Mostrar todos" }, false, Some(Acao::ServTodos)) } else { LARG - 14.0 };
+        let s = if !self.aviso.is_empty() { self.aviso.clone() } else if v.len() > SERV_MAX { format!("{} a {} de {}, role para ver mais", self.rola_serv + 1, self.rola_serv + SERV_MAX, v.len()) }
+            else { match self.servicos.wsl { Some(false) => "Não consegui ler os do WSL".into(), None if self.tem_wsl() && !self.servicos.v.is_empty() => "O WSL está desligado".into(), _ if outros > 0 && !self.serv_todos => format!("Mais {outros} do sistema e de programas"), _ => String::new() } };
+        q.texto(&s, F::T12, ret(14.0, y + 1.0, e, y + 42.0), NEVOA, Em::Esq);
     }
 
     fn d_claude(&self, q: &mut Quadro) {
@@ -1032,7 +1079,7 @@ impl App {
     fn d_editor(&self, q: &mut Quadro) {
         let mut y = 0.0;
         for (s, on, a) in [("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
-            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisos do Claude Code", self.tem_claude(), Acao::Claude), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)] {
+            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisos do Claude Code", self.tem_claude(), Acao::Claude), ("Serviços abertos, para quem programa", self.cfg.servicos, Acao::Servicos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)] {
             let l = ret(0.0, y + 1.0, LARG, y + 39.0);
             if q.sob(&l) { q.caixa(l, REALCE, q.alfa) }
             q.texto(s, F::T13, ret(14.0, l.top, 340.0, l.bottom), AREIA, Em::Esq);
