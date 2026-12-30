@@ -41,6 +41,12 @@ pub struct Servico {
     pub banco: bool, pub parar: Parar,
 }
 impl Servico {
+    /// Tem todas as palavras da busca, em qualquer ordem? Vale nome, tipo, lado e porta.
+    pub fn combina(&self, busca: &str) -> bool {
+        let portas = self.portas.iter().map(u16::to_string).collect::<Vec<_>>().join(" ");
+        let tudo = simples(&format!("{} {} {:?} {portas} {}", self.nome, self.que, self.lado, if self.claude { "claude" } else { "" }));
+        simples(busca).split_whitespace().all(|p| tudo.contains(p.trim_start_matches(':')))
+    }
     /// O que a pessoa precisa saber antes de encerrar algo que não abriu.
     pub fn cuidado(&self) -> &'static str {
         match (&self.parar, self.meu) { (_, true) => "", (Parar::Unidade(_), _) => "É do sistema do WSL e volta quando ele reiniciar", (Parar::App(_), _) => "O app inteiro vai fechar", _ => "Pode derrubar o que estiver aberto nele" }
@@ -48,6 +54,11 @@ impl Servico {
     pub fn chave(&self) -> Chave { (self.lado, self.pid, self.nasceu) }
 }
 pub type Chave = (Lado, u32, u64);
+
+/// Minúsculas e sem acentos.
+fn simples(s: &str) -> String {
+    s.to_lowercase().chars().map(|c| match c { 'á' | 'à' | 'â' | 'ã' => 'a', 'é' | 'ê' => 'e', 'í' => 'i', 'ó' | 'ô' | 'õ' => 'o', 'ú' | 'ü' => 'u', 'ç' => 'c', c => c }).collect()
+}
 
 /// O que uma leitura achou. `wsl`: se ele está ligado, e se deu para ler.
 #[derive(Clone, Default)]
@@ -422,6 +433,13 @@ mod testes {
         assert_eq!([v[0].cuidado(), v[3].cuidado()], ["", "É do sistema do WSL e volta quando ele reiniciar"]);
         assert_eq!([v[3].nome.as_str(), v[4].nome.as_str()], ["systemd-resolved", "Antigravity"]);
         assert!(interpreta_wsl("").is_empty());
+    }
+    #[test]
+    fn busca_por_nome_porta_e_tipo() {
+        let v = junta(interpreta_wsl(WSL));
+        let acha = |b: &str| v.iter().filter(|s| s.combina(b)).map(|s| s.nome.as_str()).collect::<Vec<_>>();
+        assert_eq!([acha("vite"), acha("LÓJA  vite"), acha("5173"), acha(":5432"), acha("docker"), acha("claude")], [vec!["loja"], vec!["loja"], vec!["loja"], vec!["banco-loja"], vec!["banco-loja"], vec!["loja"]]);
+        assert_eq!((acha("loja"), acha("wsl").len(), acha("").len(), acha("steam").len()), (vec!["loja", "banco-loja"], 5, 5, 0));
     }
     #[test]
     fn avisa_uma_vez_do_esquecido() {

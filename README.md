@@ -37,6 +37,7 @@ processador, medidos no PC em que foi desenvolvida.
 - Mostra os servidores e bancos que estão rodando no Windows, no WSL e no Docker, com a porta, o projeto e há quanto tempo.
 - Diz quais foram abertos pelo Claude, e avisa quando um deles fica três horas sem uso.
 - Abre no navegador ou encerra com um clique.
+- Tem busca por nome, porta ou tipo.
 
 <img src="imagens/servicos.png" width="366" alt="Lista de serviços abertos na ilha, com botões para abrir e encerrar">
 

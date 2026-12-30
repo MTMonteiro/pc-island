@@ -147,7 +147,7 @@ pub struct App {
     grava: Option<i32>, atalho_ruim: [bool; 3],
     /// Serviços abertos: a última leitura, quando foi pedida e se ainda não voltou; os esquecidos; o que está para ser
     /// encerrado; e se os que não são da pessoa também aparecem.
-    servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize,
+    servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize, busca: String,
     claude: claude::Sessoes, versao: Versao, procura_em: Instant,
     /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
     frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
@@ -264,8 +264,15 @@ impl App {
             a.rola_serv = a.rola_serv.min(a.servicos_a_vista().len().saturating_sub(desenho::SERV_MAX));
         });
     }
-    /// Os da pessoa e, se ela pediu, os outros.
-    pub fn servicos_a_vista(&self) -> Vec<&servicos::Servico> { self.servicos.v.iter().filter(|s| s.meu || self.serv_todos).collect() }
+    /// Os da pessoa e, se ela pediu, os outros. A busca procura em todos.
+    pub fn servicos_a_vista(&self) -> Vec<&servicos::Servico> {
+        let busca = self.busca.trim();
+        self.servicos.v.iter().filter(|s| if busca.is_empty() { s.meu || self.serv_todos } else { s.combina(busca) }).collect()
+    }
+    fn fim_busca(&mut self) {
+        self.busca.clear();
+        if std::mem::take(&mut self.digitando) { self.devolve_teclado() }
+    }
 
     fn procura_versao(&mut self) {
         if !self.cfg.versoes || som::SO.is_some() || self.jogando() || Instant::now() < self.procura_em || !matches!(self.versao, Versao::Nada) { return }
@@ -282,6 +289,7 @@ impl App {
         let de = self.tam_agora();
         let abria = self.vista.grande();
         if self.vista == Vista::Foco { self.fim_edicao() }
+        if self.vista == Vista::Servicos { self.fim_busca() }
         // Entre abas só a altura anima: o conteúdo troca na hora.
         let entre_telas = faixa(v).iter().any(|t| t.0 == self.vista);
         if !entre_telas { (self.aba_sob, self.aba_ini, self.aba_livre) = (None, None, false) }
@@ -541,13 +549,15 @@ impl App {
                 COM_SERVICOS.store(self.cfg.servicos, Relaxed);
                 if !self.cfg.servicos { (self.servicos, self.vigia_serv, self.serv_em) = Default::default(); if self.ultima_vista == Vista::Servicos { self.ultima_vista = Vista::Aberta } }
             }
-            Acao::ServAbre(p) => { if som::SO.is_none() { unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(format!("http://localhost:{p}")), None, None, SW_SHOWNORMAL); } } return self.vai(hwnd, Vista::Repouso) }
+            Acao::ServAbre(p) => { if som::SO.is_none() { unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(format!("http://localhost:{p}")), None, None, SW_SHOWNORMAL); } } self.antes = HWND::default(); return self.vai(hwnd, Vista::Repouso) } // o teclado fica com o navegador
             Acao::ServPara(pid, wsl) => self.conf_serv = self.servicos.v.iter().find(|s| s.pid == pid && (s.lado == servicos::Lado::Wsl) == wsl).map(|s| s.chave()),
             Acao::ServConfirma => if let Some(x) = self.conf_serv.take().and_then(|k| self.servicos.v.iter().find(|s| s.chave() == k)).cloned() {
                 self.avisa(hwnd, format!("Encerrando {}…", x.nome));
                 servicos::encerra(&self.saida, x);
             },
             Acao::ServCancela => self.conf_serv = None,
+            Acao::ServBusca => self.pede_teclado(hwnd),
+            Acao::ServLimpa => self.muda_tamanho(|a| { a.fim_busca(); a.rola_serv = 0 }),
             Acao::ServTodos => self.muda_tamanho(|a| { a.serv_todos = !a.serv_todos; a.rola_serv = 0 }),
             Acao::Jogo => { self.cfg.jogo = !self.cfg.jogo; self.cfg.salva() }
             Acao::Versoes => { self.cfg.versoes = !self.cfg.versoes; self.cfg.salva() }
@@ -854,6 +864,19 @@ impl App {
         self.cfg.salva();
     }
     fn tecla(&mut self, hwnd: HWND, c: u32) {
+        if self.vista == Vista::Servicos && self.digitando {
+            self.muda_tamanho(|a| {
+                match c {
+                    8 => { a.busca.pop(); }
+                    27 if !a.busca.is_empty() => a.busca.clear(),
+                    127 => a.busca.clear(), // Ctrl+Backspace
+                    13 | 27 => { a.digitando = false; a.devolve_teclado() }
+                    _ => if let Some(c) = char::from_u32(c).filter(|c| !c.is_control() && a.busca.chars().count() < 40) { a.busca.push(c) },
+                }
+                (a.rola_serv, a.conf_serv) = (0, None);
+            });
+            return self.redesenha(hwnd);
+        }
         let (true, Some(i)) = (self.digitando, self.edita) else { return };
         let Some(l) = self.cfg.lembretes.get_mut(i) else { return };
         match c {
@@ -1149,7 +1172,7 @@ fn main() -> Result<()> {
             rec: 1, linhas: Vec::new(), procs: 0, lendo: false, aviso: String::new(),
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
             alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
-            servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0,
+            servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0, busca: String::new(),
             claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,
