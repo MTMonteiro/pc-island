@@ -53,6 +53,8 @@ pub enum Evento {
     /// Os avisos do Claude Code foram ligados ou desligados, ou não deu.
     ClaudeMudou { liga: bool, ok: bool, texto: String },
     Servicos(crate::servicos::Lido),
+    /// Uma placa de vídeo está ligada mas não funciona.
+    PlacaParada(String),
     Limites(Vec<crate::limites::Conta>),
     /// A janela de login do Claude Code fechou, tenha dado certo ou não.
     Entrou,

@@ -36,7 +36,7 @@ const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str 
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    ClaudeVai(u32), Claude, VerPicos, Picos, Limites, LimAvisa, Acordado, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, VerPicos, Picos, Telas, Video, VideoSim, VideoNao, Limites, LimAvisa, Acordado, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -257,7 +257,7 @@ impl App {
             Vista::Claude => (LARG, ABAS + self.alt_limites() + if self.tem_claude() { CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32 } else { 0.0 }),
             Vista::Guia => (LARG, 44.0 + 42.0 + PASSO * 3.0 + 50.0),
             Vista::Mostrar => (LARG, ABAS + 8.0 + 31.0 * (self.itens.len() + 1) as f32 + 8.0 + 48.0),
-            Vista::Editor => (LARG, ABAS + 39.0 * 12.0 + 48.0),
+            Vista::Editor => (LARG, ABAS + 39.0 * 13.0 + 48.0),
             Vista::Programar => (LARG, ABAS + 39.0 * 5.0 + 48.0),
             Vista::Tema => (LARG, ABAS + 34.0 + 106.0 + 40.0 + 101.0 + 120.0 + 48.0),
         }
@@ -459,7 +459,7 @@ impl App {
     fn d_alerta(&self, q: &mut Quadro, w: f32) {
         let a = q.d.larg(&self.alerta.titulo, F::N15);
         q.texto(&self.alerta.titulo, F::N15, ret(17.0, 1.0, 20.0 + a, 41.0), AREIA, Em::Esq);
-        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Limite => Acao::Aba(Vista::Claude), TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
+        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Limite => Acao::Aba(Vista::Claude), TipoAlerta::Placa => Acao::AvisoOk, TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
         let mut fim = w - 6.0;
         for (s, acao, forte) in self.alerta.botoes() {
             let l = q.d.larg(s, F::T13) + 28.0;
@@ -1212,6 +1212,18 @@ impl App {
         let m = y + 20.0;
         q.botao(LARG - 8.0, m, "Instalar extensão", false, Some(Acao::Guia));
         q.texto("Volume por aba do navegador", F::T13, ret(14.0, y + 1.0, 300.0, y + 39.0), AREIA, Em::Esq);
+        y += 39.0;
+        q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
+        let m = y + 20.0;
+        if self.conf_video {
+            let e = q.botao(LARG - 8.0, m, "Reiniciar", true, Some(Acao::VideoSim));
+            let e = q.botao(e, m, "Cancelar", false, Some(Acao::VideoNao));
+            q.texto("As telas piscam por uns segundos", F::T13, ret(14.0, y + 1.0, e, y + 39.0), AREIA, Em::Esq);
+        } else {
+            let e = q.botao(LARG - 8.0, m, "Reiniciar o vídeo", false, Some(Acao::Video));
+            let e = q.botao(e, m, "Procurar telas", false, Some(Acao::Telas));
+            q.texto("Monitor sem imagem", F::T13, ret(14.0, y + 1.0, e, y + 39.0), AREIA, Em::Esq);
+        }
         y += 39.0;
         q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
         let m = y + 20.0;

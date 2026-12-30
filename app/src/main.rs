@@ -14,6 +14,7 @@ mod json;
 mod leitura;
 mod limites;
 mod midia;
+mod monitor;
 mod picos;
 mod posicao;
 mod processos;
@@ -92,7 +93,7 @@ impl Anim {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic, Claude(u32), Versao, Atualizada, Servico, Limite }
+pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic, Claude(u32), Versao, Atualizada, Servico, Limite, Placa }
 /// O aviso que faz a ilha crescer sozinha.
 #[derive(Default)]
 pub struct Alerta { pub titulo: String, pub texto: String, pub tipo: TipoAlerta }
@@ -106,6 +107,7 @@ impl Alerta {
             TipoAlerta::Lembrete(_) => vec![("Ok", Acao::AvisoOk, true), ("Adiar 5 min", Acao::AvisoAdia, false)],
             TipoAlerta::Mic | TipoAlerta::Atualizada => vec![],
             TipoAlerta::Claude(n) => vec![("Abrir", Acao::ClaudeVai(n), true)],
+            TipoAlerta::Placa => vec![("Ok", Acao::AvisoOk, true)],
             TipoAlerta::Limite => vec![("Ver", Acao::Aba(Vista::Claude), true), ("Ok", Acao::AvisoOk, false)],
             TipoAlerta::Servico => vec![("Ver", Acao::Aba(Vista::Servicos), true), ("Ok", Acao::AvisoOk, false)],
             TipoAlerta::Versao => vec![("Atualizar", Acao::Atualiza, true), ("Depois", Acao::AvisoOk, false)],
@@ -153,7 +155,7 @@ pub struct App {
     /// encerrado; e se os que não são da pessoa também aparecem.
     servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize, busca: String,
     /// Limites do Claude, e quando foram pedidos.
-    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>, entrando: Option<String>, vigia_lim: limites::Vigia, picos: picos::Picos, ver_picos: bool, rola_picos: usize, acordado: acordado::Acordado,
+    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>, entrando: Option<String>, vigia_lim: limites::Vigia, picos: picos::Picos, ver_picos: bool, rola_picos: usize, conf_video: bool, acordado: acordado::Acordado,
     claude: claude::Sessoes, versao: Versao, procura_em: Instant,
     /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
     frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
@@ -353,6 +355,7 @@ impl App {
         self.conf = None;
         self.conf_wsl = false;
         self.conf_serv = None;
+        self.conf_video = false;
         self.sob = None;
         if v == Vista::Servicos { self.serv_em = None; self.rola_serv = 0; self.le_servicos() }
         self.le_limites();
@@ -363,7 +366,7 @@ impl App {
             let _ = KillTimer(Some(hwnd), T_ABA);
             SetCoalescableTimer(Some(hwnd), T_LEITURA, if abre { 1000 } else { 2000 }, None, if abre { 50 } else { 200 });
             if matches!(v, Vista::Editor | Vista::Mostrar | Vista::Programar | Vista::Tema) { self.inicio = inicio::ligado(); SetTimer(Some(hwnd), T_FORA, 80, None); }
-            if v == Vista::Alerta { SetTimer(Some(hwnd), T_ALERTA, match self.alerta.tipo { TipoAlerta::Recurso => 6000, TipoAlerta::Mic => 1800, TipoAlerta::Abas | TipoAlerta::Liberou | TipoAlerta::Atualizada => 5000, TipoAlerta::Claude(_) => 8000, _ => 12000 }, None); }
+            if v == Vista::Alerta { SetTimer(Some(hwnd), T_ALERTA, match self.alerta.tipo { TipoAlerta::Recurso => 6000, TipoAlerta::Mic => 1800, TipoAlerta::Abas | TipoAlerta::Liberou | TipoAlerta::Atualizada => 5000, TipoAlerta::Claude(_) => 8000, TipoAlerta::Placa => 30000, _ => 12000 }, None); }
         }
         if abre && !abria {
             // Alguém pode ter mexido no mudo pelo Windows ou pelo próprio microfone.
@@ -520,6 +523,7 @@ impl App {
                         None => if pediu { self.avisa(hwnd, "Não consegui falar com o GitHub".into()) } else { self.procura_em = Instant::now() + Duration::from_secs(3600) },
                     }
                 }
+                Evento::PlacaParada(p) => self.fila.push(Alerta { titulo: format!("{p} não iniciou"), texto: "Reinicie o PC com ela ligada, sem mexer no cabo".into(), tipo: TipoAlerta::Placa }),
                 Evento::Entrou => self.entrando = None,
                 Evento::Limites(l) => if self.cfg.limites { self.muda_tamanho(|a| a.limites = limites::junta(std::mem::take(&mut a.limites), l)); self.vigia_limites() },
                 Evento::Servicos(l) => self.chegaram_servicos(l),
@@ -629,6 +633,18 @@ impl App {
             Acao::ServBusca => self.pede_teclado(hwnd),
             Acao::ServLimpa => self.muda_tamanho(|a| { a.fim_busca(); a.rola_serv = 0 }),
             Acao::ServTodos => self.muda_tamanho(|a| { a.serv_todos = !a.serv_todos; a.rola_serv = 0 }),
+            Acao::Telas => {
+                self.avisa(hwnd, "Procurando telas…".into());
+                let s = self.saida.clone();
+                std::thread::spawn(move || s.manda(Evento::Aviso(monitor::procura_e_conta())));
+            }
+            Acao::Video => self.conf_video = true,
+            Acao::VideoNao => self.conf_video = false,
+            Acao::VideoSim => {
+                self.conf_video = false;
+                let s = self.saida.clone();
+                std::thread::spawn(move || if !monitor::reinicia_video() { s.manda(Evento::Aviso("Solte as teclas e tente de novo".into())) });
+            }
             Acao::VerPicos => { self.ver_picos = !self.ver_picos; self.rola_picos = 0; self.conf = None }
             Acao::Picos => {
                 self.cfg.picos = !self.cfg.picos;
@@ -1234,6 +1250,8 @@ fn main() -> Result<()> {
         let abas = abas::Abas::default();
         if som::SO.is_none() { abas::atualiza(); atualiza::limpa() }
         abas::atende(abas.clone(), saida.clone());
+        let s3 = saida.clone();
+        monitor::vigia(move |p| s3.manda(Evento::PlacaParada(p)));
         let pede_som = som::inicia(saida.clone());
         let (s1, s2) = (saida.clone(), saida.clone());
         let pede_midia = midia::inicia(move |m| if som::SO.is_none() { s1.manda(Evento::Midia(m)) });
@@ -1256,7 +1274,7 @@ fn main() -> Result<()> {
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
             alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
             servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0, busca: String::new(),
-            limites: Vec::new(), lim_em: None, lim_pergunta: None, entrando: None, vigia_lim: Default::default(), picos: picos::Picos::le(), ver_picos: false, rola_picos: 0, acordado: Default::default(),
+            limites: Vec::new(), lim_em: None, lim_pergunta: None, entrando: None, vigia_lim: Default::default(), picos: picos::Picos::le(), ver_picos: false, rola_picos: 0, conf_video: false, acordado: Default::default(),
             claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,
