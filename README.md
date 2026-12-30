@@ -14,8 +14,12 @@ processador, medidos no PC em que foi desenvolvida.
 - Mostra CPU, memória, placas de vídeo, internet e bateria.
 - Lista os apps que mais pesam e permite encerrá-los.
 - Liga e para o WSL.
+- **Ver picos** lembra o que deixou o PC lento nos últimos 7 dias, e quem foi o culpado.
+- Avisa quando uma placa de vídeo está ligada mas não iniciou, e ajuda quando um monitor fica sem imagem.
 - **Liberar memória** descansa abas paradas e recolhe a memória de programas em segundo plano. Os programas continuam
   abertos, e os que estão à vista não são tocados.
+
+<img src="imagens/picos.png" width="366" alt="Tela de uso da ilha, com a lista do que deixou o PC lento">
 
 **Som**
 - Ajusta o volume de cada app e de cada aba do navegador.
@@ -30,7 +34,8 @@ processador, medidos no PC em que foi desenvolvida.
 **Claude Code**
 - Avisa quando uma sessão termina, para com erro ou espera uma resposta sua. Um clique leva até ela.
 - Funciona com sessões do app do Claude, do terminal e do VS Code, no Windows e no WSL.
-- Mostra quanto do limite da sessão e da semana já foi usado, e quando renova.
+- Mostra quanto do limite da sessão e da semana já foi usado, e quando renova. Avisa em 80%, em 95% e quando renova.
+- Não deixa o PC dormir enquanto uma sessão trabalha.
 
 <img src="imagens/claude.png" width="366" alt="Lista de sessões do Claude Code na ilha">
 
@@ -81,7 +86,7 @@ próprio PC, e não envia nada para a internet.
 
 ## Avisos do Claude Code
 
-Clique na engrenagem e marque **Avisos do Claude Code**. A ilha acrescenta ganchos ao `settings.json` do Claude Code, no
+Clique na engrenagem, abra **Programar** e marque **Avisos do Claude Code**. A ilha acrescenta ganchos ao `settings.json` do Claude Code, no
 Windows e no WSL, sem mexer no que já está lá, e guarda uma cópia do arquivo anterior em `settings.json.antes-da-ilha`.
 Desmarcar tira os ganchos. Para incluir o WSL, ele precisa estar ligado na hora de marcar.
 
@@ -89,7 +94,7 @@ Sessões que já estavam abertas costumam pegar a mudança sozinhas; se alguma n
 
 ## Limites de uso do Claude
 
-Clique na engrenagem e marque **Limites de uso do Claude**. Para ver também na ilha fechada, ao lado de CPU e memória,
+Clique na engrenagem, abra **Programar** e marque **Limites de uso do Claude**. Para ver também na ilha fechada, ao lado de CPU e memória,
 marque **Limites do Claude** na aba **Mostrar**.
 
 <img src="imagens/limites.png" width="366" alt="Limites de duas contas do Claude na ilha">
@@ -106,12 +111,22 @@ O app do Claude tem um login só dele. Para ver os limites daquela conta, entre 
 
 ## Serviços abertos
 
-Clique na engrenagem e marque **Serviços abertos, para quem programa**. A ilha separa o que é seu do que é do Windows, de
+Clique na engrenagem, abra **Programar** e marque **Serviços abertos no Windows e no WSL**. A ilha separa o que é seu do que é do Windows, de
 apps instalados e de ferramentas como editores. **Mostrar todos** exibe o resto, que também dá para encerrar: a
 confirmação avisa o que acontece. O que é do próprio Windows, ou exige administrador, aparece sem esse botão.
 
 Só entram programas que esperam conexões em alguma porta. Um processo sem porta, como um `watch` de testes, não aparece.
 A ilha nunca liga o WSL para procurar.
+
+## PC lento e monitor sem imagem
+
+Em **Uso**, o botão **Ver picos** troca a lista de apps pelo que levou o processador ou a memória ao limite por mais de 20
+segundos. A ilha grava isso num arquivo só no seu PC; dá para desligar em **Lembrar o que deixou o PC lento**.
+
+Na engrenagem, a linha **Monitor sem imagem** tem dois botões. **Procurar telas** faz o Windows conferir as saídas de vídeo
+e acender o que estiver ligado. **Reiniciar o vídeo** usa o atalho Win+Ctrl+Shift+B do Windows. Nenhum dos dois resolve uma
+placa de vídeo que não iniciou, como pode acontecer com uma placa externa ligada com o PC em uso: nesse caso a ilha avisa,
+e o que resolve é reiniciar o PC.
 
 ## Atalhos
 

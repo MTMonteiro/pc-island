@@ -247,7 +247,7 @@ impl Pico {
     /// "Antivírus do Windows, 61%", com o segundo depois de um ponto, se houver.
     pub fn detalhe(&self) -> String {
         if self.quem.is_empty() { return "Nenhum programa se destacou".into() }
-        self.quem.iter().map(|(n, v)| if self.tipo == Tipo::Cpu { format!("{n}, {v:.0}%") } else { format!("{n}, {} GB", crate::num(*v, 1)) }).collect::<Vec<_>>().join(" · ")
+        self.quem.iter().map(|(n, v)| if self.tipo == Tipo::Cpu { format!("{n}, {v:.0}%") } else { format!("{n}, {} GB", crate::num(*v, 1)) }).collect::<Vec<_>>().join("; ")
     }
 
     /// Quando começou, na hora local.
@@ -485,7 +485,7 @@ mod testes {
     fn frases() {
         let v = exemplo(T);
         assert_eq!(v.iter().map(Pico::titulo).collect::<Vec<_>>(), ["Processador em 99% por 2 min", "Memória em 95% por 21 min", "Processador em 92% por 45 s", "Processador em 100% por 1 h 20 min"]);
-        assert_eq!([v[0].detalhe(), v[1].detalhe()], ["Antivírus do Windows, 61%", "WSL, 11,8 GB · Google Chrome, 6,4 GB"]);
+        assert_eq!([v[0].detalhe(), v[1].detalhe()], ["Antivírus do Windows, 61%", "WSL, 11,8 GB; Google Chrome, 6,4 GB"]);
         assert_eq!([59, 60, 89, 90, 3599, 7200].map(duracao), ["59 s", "1 min", "1 min", "2 min", "1 h", "2 h"]);
         let h = |ha: i64| hora(T - ha, T, -10800);
         assert_eq!([h(1080), h(37800), h(37801), h(86400), h(2 * 86400), h(6 * 86400), h(7 * 86400)], ["10:12", "0:00", "ontem 23:59", "ontem 10:30", "seg 10:30", "qui 10:30", "há 7 dias, 10:30"]);

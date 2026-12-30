@@ -37,6 +37,8 @@ dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
 | `src/servicos.rs` | Serviços abertos no Windows, no WSL e no Docker: de quem são, como encerrar e quais foram esquecidos |
 | `src/limites.rs` | Limites de uso do Claude, de todas as contas: pergunta ao Claude Code (`usage_report`, experimental) e lê o `.claude.json` dele |
 | `src/picos.rs` | Picos de processador e memória e quem os causou, guardados em `%LOCALAPPDATA%\PC Island\picos.txt` |
+| `src/acordado.rs` | Não deixa o PC dormir enquanto uma sessão do Claude trabalha |
+| `src/monitor.rs` | Telas ligadas, procurar telas, reiniciar o vídeo e placa que não iniciou |
 | `src/jogo.rs` | O programa que está na frente, e se é um jogo |
 | `src/atualiza.rs` | Versão nova: busca no GitHub, confere o SHA-256 e troca o executável |
 | `src/json.rs` | Leitor de JSON que guarda a posição de cada valor, para editar um arquivo sem reescrevê-lo |

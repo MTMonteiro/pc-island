@@ -39,6 +39,8 @@ inclusive os requisitos de uso limitado.
   um nome a cada um. A linha de comando não aparece na tela nem é guardada.
 - **Internet:** a única conexão é com o GitHub, uma vez por dia, para saber se há versão nova. O GitHub recebe o que
   qualquer site recebe, como o seu endereço IP. Dá para desligar na engrenagem.
+- **Picos:** a ilha guarda por 7 dias a hora em que o processador ou a memória chegou ao limite e o nome dos programas que
+  mais pesaram, em `%LOCALAPPDATA%\PC Island\picos.txt`. Dá para desligar na engrenagem.
 - **Preferências:** ficam em `%APPDATA%\pc-island\config.txt`.
 
 ## Dúvidas

@@ -645,13 +645,14 @@ impl App {
             q.texto("Use /usage no Claude Code do terminal para ele guardar os números", F::T12, ret(14.0, 26.0, LARG - 14.0, 46.0), NEVOA, Em::Esq);
             y = CLAUDE;
         }
+        let folga = crate::limites::mais_folga(&self.limites).filter(|&i| crate::limites::hoje() - self.limites[i].lido <= 3600);
         for (n, c) in self.limites.iter().enumerate() {
             if n > 0 { q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0) }
             let s = (crate::limites::hoje() - c.lido).max(0) as u64;
             let ha = if c.limites.is_empty() { String::new() } else if s < 60 { "lido agora".into() } else { format!("lido há {}", tempo(s)) };
             let w = q.d.larg(&ha, F::T12) + 2.0;
             q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 7.0, LARG - 14.0, y + 29.0), NEVOA, Em::Dir);
-            q.texto(&format!("{}: {}", crate::limites::rotulo(n), c.nome), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
+            q.texto(&format!("{}: {}{}", crate::limites::rotulo(n), c.nome, if folga == Some(n) { ", com mais folga" } else { "" }), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
             y += LIM_CAB;
             if c.limites.is_empty() {
                 let abrindo = self.entrando.as_ref() == Some(&c.id);
