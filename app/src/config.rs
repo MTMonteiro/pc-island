@@ -12,7 +12,7 @@ pub struct Config { pub repouso: Vec<String>, pub aberta: Vec<String>, pub tr: u
     pub tema: usize, pub destaque: usize, pub tamanho: u32, pub cantos: u32, pub notch: bool, pub agua: bool,
     pub abrir: Option<Atalho>, pub mic: Option<Atalho>, pub libera: Option<Atalho>, pub abas_min: u32, pub abas_auto: bool,
     /// Jogo aberto: libera memória e segura os avisos. `claude` guarda o programa que os ganchos chamam; vazio, desligado.
-    pub jogo: bool, pub claude: String, pub versoes: bool, pub servicos: bool, pub limites: bool, pub avisada: String }
+    pub jogo: bool, pub claude: String, pub versoes: bool, pub servicos: bool, pub limites: bool, pub limite_avisa: bool, pub acordado: bool, pub avisada: String }
 
 pub const TAMANHOS: [u32; 5] = [90, 100, 110, 125, 150];
 
@@ -23,7 +23,7 @@ impl Config {
     pub fn padrao(itens: &[crate::Item]) -> Self {
         let gpu = itens.iter().rfind(|i| i.chave.starts_with("gpu"));
         let repouso = ["cpu", "mem"].iter().map(|s| s.to_string()).chain(gpu.map(|g| g.chave.clone())).chain(["midia", "uso"].map(String::from)).collect();
-        Config { repouso, aberta: itens.iter().map(|i| i.chave.clone()).collect(), tr: 0, ta: 0, limite: 90, pos: None, esconde: true, foco: 25, pausa: 5, som_aviso: false, lembretes: Lembrete::prontos(), tema: 0, destaque: 0, tamanho: 100, cantos: 50, notch: true, agua: true, abrir: Some(Atalho::padrao(ABRIR)), mic: Some(Atalho::padrao(MIC)), libera: Some(Atalho::padrao(LIBERA)), abas_min: 60, abas_auto: false, jogo: false, claude: String::new(), versoes: true, servicos: false, limites: false, avisada: String::new() }
+        Config { repouso, aberta: itens.iter().map(|i| i.chave.clone()).collect(), tr: 0, ta: 0, limite: 90, pos: None, esconde: true, foco: 25, pausa: 5, som_aviso: false, lembretes: Lembrete::prontos(), tema: 0, destaque: 0, tamanho: 100, cantos: 50, notch: true, agua: true, abrir: Some(Atalho::padrao(ABRIR)), mic: Some(Atalho::padrao(MIC)), libera: Some(Atalho::padrao(LIBERA)), abas_min: 60, abas_auto: false, jogo: false, claude: String::new(), versoes: true, servicos: false, limites: false, limite_avisa: false, acordado: false, avisada: String::new() }
     }
 
     pub fn le(itens: &[crate::Item]) -> Self {
@@ -50,6 +50,8 @@ impl Config {
                 "modo_jogo" => c.jogo = v.trim() == "1",
                 "avisos_claude" => c.claude = v.trim().into(),
                 "procurar_versoes" => c.versoes = v.trim() != "0",
+                "avisa_limite_claude" => c.limite_avisa = v.trim() == "1",
+                "acordado_com_claude" => c.acordado = v.trim() == "1",
                 "limites_claude" => c.limites = v.trim() == "1",
                 "servicos_abertos" => c.servicos = v.trim() == "1",
                 "versao_avisada" => c.avisada = v.trim().into(),
@@ -80,7 +82,7 @@ impl Config {
         let pos = self.pos.as_ref().map_or(String::new(), |p| format!("posicao={};{:.5};{:.5}\n", p.monitor, p.fx, p.fy));
         let foco = format!("foco={};{}\naviso_com_som={}\n{}", self.foco, self.pausa, self.som_aviso as u8, self.lembretes.iter().map(|l| format!("lembrete={}\n", l.linha())).collect::<String>());
         let nome = |a: Option<Atalho>| a.map_or("nenhum".into(), |a| a.nome());
-        let atalhos = format!("versao=2\natalho_abrir={}\natalho_microfone={}\natalho_liberar={}\nabas_paradas_min={}\nabas_descansam_sozinhas={}\nmodo_jogo={}\navisos_claude={}\nprocurar_versoes={}\nservicos_abertos={}\nlimites_claude={}\nversao_avisada={}\n", nome(self.abrir), nome(self.mic), nome(self.libera), self.abas_min, self.abas_auto as u8, self.jogo as u8, self.claude, self.versoes as u8, self.servicos as u8, self.limites as u8, self.avisada);
+        let atalhos = format!("versao=2\natalho_abrir={}\natalho_microfone={}\natalho_liberar={}\nabas_paradas_min={}\nabas_descansam_sozinhas={}\nmodo_jogo={}\navisos_claude={}\nprocurar_versoes={}\nservicos_abertos={}\nlimites_claude={}\navisa_limite_claude={}\nacordado_com_claude={}\nversao_avisada={}\n", nome(self.abrir), nome(self.mic), nome(self.libera), self.abas_min, self.abas_auto as u8, self.jogo as u8, self.claude, self.versoes as u8, self.servicos as u8, self.limites as u8, self.limite_avisa as u8, self.acordado as u8, self.avisada);
         let visual = format!("tema={}\ndestaque={}\ntamanho={}\ncantos={}\nformato={}\nagua_na_pilula={}\n", TEMAS[self.tema].chave, DESTAQUES[self.destaque].0, self.tamanho, self.cantos, if self.notch { "preso" } else { "flutuante" }, self.agua as u8);
         let _ = std::fs::write(a, format!("repouso={}\naberta={}\ntransparencia_repouso={}\ntransparencia_aberta={}\nlimite_alerta={}\nesconder_na_captura={}\n{atalhos}{visual}{foco}{pos}", self.repouso.join(","), self.aberta.join(","), self.tr, self.ta, self.limite, self.esconde as u8));
     }

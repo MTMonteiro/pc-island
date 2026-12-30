@@ -11,3 +11,6 @@ target/
 
 # Pacote da loja, montado por loja/monta.py
 loja/*.zip
+
+# Cópias de trabalho dos agentes
+.claude/

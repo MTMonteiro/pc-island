@@ -36,7 +36,7 @@ const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str 
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    ClaudeVai(u32), Claude, Limites, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, Limites, LimAvisa, Acordado, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -257,7 +257,8 @@ impl App {
             Vista::Claude => (LARG, ABAS + self.alt_limites() + if self.tem_claude() { CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32 } else { 0.0 }),
             Vista::Guia => (LARG, 44.0 + 42.0 + PASSO * 3.0 + 50.0),
             Vista::Mostrar => (LARG, ABAS + 8.0 + 31.0 * (self.itens.len() + 1) as f32 + 8.0 + 48.0),
-            Vista::Editor => (LARG, ABAS + 39.0 * 14.0 + 48.0),
+            Vista::Editor => (LARG, ABAS + 39.0 * 11.0 + 48.0),
+            Vista::Programar => (LARG, ABAS + 39.0 * 5.0 + 48.0),
             Vista::Tema => (LARG, ABAS + 34.0 + 106.0 + 40.0 + 101.0 + 120.0 + 48.0),
         }
     }
@@ -380,6 +381,7 @@ impl App {
                 Vista::Aberta => self.d_aberta(&mut q),
                 Vista::Som => self.d_som(&mut q),
                 Vista::Editor => self.d_editor(&mut q),
+                Vista::Programar => self.d_programar(&mut q),
                 Vista::Mostrar => self.d_mostrar(&mut q),
                 Vista::Tema => self.d_tema(&mut q),
                 Vista::Foco => self.d_foco(&mut q),
@@ -457,7 +459,7 @@ impl App {
     fn d_alerta(&self, q: &mut Quadro, w: f32) {
         let a = q.d.larg(&self.alerta.titulo, F::N15);
         q.texto(&self.alerta.titulo, F::N15, ret(17.0, 1.0, 20.0 + a, 41.0), AREIA, Em::Esq);
-        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
+        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Limite => Acao::Aba(Vista::Claude), TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
         let mut fim = w - 6.0;
         for (s, acao, forte) in self.alerta.botoes() {
             let l = q.d.larg(s, F::T13) + 28.0;
@@ -1150,18 +1152,31 @@ impl App {
         q.botao(e, y + 24.0, "Restaurar padrão", false, Some(Acao::Padrao));
     }
 
-    fn d_editor(&self, q: &mut Quadro) {
-        let mut y = 0.0;
-        for (s, on, a) in [("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
-            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisos do Claude Code", self.tem_claude(), Acao::Claude), ("Limites de uso do Claude", self.cfg.limites, Acao::Limites), ("Serviços abertos, para quem programa", self.cfg.servicos, Acao::Servicos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)] {
+    /// Opções de ligar e desligar, uma por linha. Devolve onde a próxima parte começa.
+    fn opcoes(&self, q: &mut Quadro, mut y: f32, v: &[(&str, bool, Acao)]) -> f32 {
+        for &(s, on, a) in v {
             let l = ret(0.0, y + 1.0, LARG, y + 39.0);
             if q.sob(&l) { q.caixa(l, REALCE, q.alfa) }
-            q.texto(s, F::T13, ret(14.0, l.top, 340.0, l.bottom), AREIA, Em::Esq);
+            q.texto(s, F::T13, ret(14.0, l.top, LARG - 62.0, l.bottom), AREIA, Em::Esq);
             q.marca(ret(LARG - 54.0, y + 12.0, LARG - 38.0, y + 28.0), on, false);
             q.zona(l, a);
             y += 39.0;
             q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
         }
+        y
+    }
+
+    fn d_programar(&self, q: &mut Quadro) {
+        let c = &self.cfg;
+        let y = self.opcoes(q, 0.0, &[("Avisos do Claude Code", self.tem_claude(), Acao::Claude), ("Manter o PC acordado enquanto o Claude trabalha", c.acordado && self.tem_claude(), Acao::Acordado),
+            ("Limites de uso do Claude", c.limites, Acao::Limites), ("Avisar quando um limite passar de 80% ou renovar", c.limite_avisa && c.limites, Acao::LimAvisa), ("Serviços abertos no Windows e no WSL", c.servicos, Acao::Servicos)]);
+        let e = q.botao(LARG - 8.0, y + 24.0, "Pronto", true, Some(Acao::Pronto));
+        q.texto(&self.aviso, F::T12, ret(14.0, y + 1.0, e, y + 48.0), NEVOA, Em::Esq);
+    }
+
+    fn d_editor(&self, q: &mut Quadro) {
+        let mut y = self.opcoes(q, 0.0, &[("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
+            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)]);
         for (id, nome, a) in [(ABRIR, "Abrir e fechar a ilha", self.cfg.abrir), (MIC, "Silenciar o microfone", self.cfg.mic), (LIBERA, "Liberar memória", self.cfg.libera)] {
             let m = y + 20.0;
             let s = if self.grava == Some(id) { "Aperte as teclas…".into() } else { a.map_or("Nenhum".into(), |a| a.nome()) };

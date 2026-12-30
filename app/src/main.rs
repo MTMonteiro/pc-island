@@ -1,6 +1,7 @@
 //! PC Island: uma ilha no topo da tela com o uso do PC. Abre ao passar o mouse.
 #![windows_subsystem = "windows"]
 mod abas;
+mod acordado;
 mod atalhos;
 mod atualiza;
 mod claude;
@@ -60,7 +61,7 @@ const T_FORA: usize = 6;
 const T_ABA: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Vista { Repouso, Alerta, Aberta, Som, Foco, Claude, Servicos, Editor, Mostrar, Tema, Guia }
+pub enum Vista { Repouso, Alerta, Aberta, Som, Foco, Claude, Servicos, Editor, Mostrar, Programar, Tema, Guia }
 impl Vista { pub fn grande(self) -> bool { !matches!(self, Vista::Repouso | Vista::Alerta) } }
 /// As abas do topo, na ordem em que aparecem. Tela nova: uma `Vista`, o desenho dela e uma linha aqui.
 pub const TELAS: &[(Vista, &str)] = &[(Vista::Aberta, "Uso"), (Vista::Som, "Som"), (Vista::Foco, "Foco"), (Vista::Claude, "Claude"), (Vista::Servicos, "Serviços")];
@@ -68,7 +69,7 @@ pub const TELAS: &[(Vista, &str)] = &[(Vista::Aberta, "Uso"), (Vista::Som, "Som"
 static COM_CLAUDE: AtomicBool = AtomicBool::new(false);
 static COM_SERVICOS: AtomicBool = AtomicBool::new(false);
 /// As abas da engrenagem.
-pub const AJUSTES: &[(Vista, &str)] = &[(Vista::Editor, "Geral"), (Vista::Mostrar, "Mostrar"), (Vista::Tema, "Aparência")];
+pub const AJUSTES: &[(Vista, &str)] = &[(Vista::Editor, "Geral"), (Vista::Mostrar, "Mostrar"), (Vista::Programar, "Programar"), (Vista::Tema, "Aparência")];
 /// As abas que aparecem numa vista; vazio se ela não tem nenhuma.
 pub fn faixa(v: Vista) -> Vec<(Vista, &'static str)> {
     let ha = |t: &&(Vista, &str)| match t.0 { Vista::Claude => COM_CLAUDE.load(Relaxed), Vista::Servicos => COM_SERVICOS.load(Relaxed), _ => true };
@@ -90,7 +91,7 @@ impl Anim {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic, Claude(u32), Versao, Atualizada, Servico }
+pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic, Claude(u32), Versao, Atualizada, Servico, Limite }
 /// O aviso que faz a ilha crescer sozinha.
 #[derive(Default)]
 pub struct Alerta { pub titulo: String, pub texto: String, pub tipo: TipoAlerta }
@@ -104,6 +105,7 @@ impl Alerta {
             TipoAlerta::Lembrete(_) => vec![("Ok", Acao::AvisoOk, true), ("Adiar 5 min", Acao::AvisoAdia, false)],
             TipoAlerta::Mic | TipoAlerta::Atualizada => vec![],
             TipoAlerta::Claude(n) => vec![("Abrir", Acao::ClaudeVai(n), true)],
+            TipoAlerta::Limite => vec![("Ver", Acao::Aba(Vista::Claude), true), ("Ok", Acao::AvisoOk, false)],
             TipoAlerta::Servico => vec![("Ver", Acao::Aba(Vista::Servicos), true), ("Ok", Acao::AvisoOk, false)],
             TipoAlerta::Versao => vec![("Atualizar", Acao::Atualiza, true), ("Depois", Acao::AvisoOk, false)],
             TipoAlerta::FimFoco => vec![("Ok", Acao::AvisoOk, true)],
@@ -150,7 +152,7 @@ pub struct App {
     /// encerrado; e se os que não são da pessoa também aparecem.
     servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize, busca: String,
     /// Limites do Claude, e quando foram pedidos.
-    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>, entrando: Option<String>,
+    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>, entrando: Option<String>, vigia_lim: limites::Vigia, acordado: acordado::Acordado,
     claude: claude::Sessoes, versao: Versao, procura_em: Instant,
     /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
     frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
@@ -223,10 +225,20 @@ impl App {
         COM_CLAUDE.store(tem, Relaxed);
         if !tem && self.ultima_vista == Vista::Claude { self.ultima_vista = Vista::Aberta }
     }
+    /// Avisa do limite que encheu ou renovou. Também sem leitura nova: é a hora que passa que renova.
+    fn vigia_limites(&mut self) {
+        if !self.cfg.limites || !self.cfg.limite_avisa { return }
+        for r in self.vigia_lim.ve(&self.limites) { self.fila.push(Alerta { titulo: claude::corta(&r.titulo, 44), texto: claude::corta(&r.texto, 60), tipo: TipoAlerta::Limite }) }
+    }
+    /// Com uma sessão do Claude trabalhando, o PC não dorme; a não ser que a bateria esteja no fim.
+    fn segura_acordado(&mut self) {
+        let acabando = self.bateria.as_ref().is_some_and(|b| b.pct <= 15 && !b.carregando);
+        self.acordado.ajusta(self.cfg.acordado && !acabando && self.claude.trabalhando() > 0);
+    }
     /// Só lê o que alguém está vendo. Perguntar abre o Claude Code por um ou dois segundos, então é de vez em quando.
     fn le_limites(&mut self) {
         let aba = self.vista == Vista::Claude;
-        if !self.cfg.limites || self.oculta || self.jogando() || !aba && !self.tem("limites", false) { return }
+        if !self.cfg.limites || self.oculta || self.jogando() || !aba && !self.tem("limites", false) && !self.cfg.limite_avisa { return }
         let faz = |t: Option<Instant>, s: u64| t.is_none_or(|t| t.elapsed().as_secs() >= s);
         let pergunta = faz(self.lim_pergunta, if aba { 180 } else { 600 });
         if !pergunta && !(aba && faz(self.lim_em, 30)) { return }
@@ -337,7 +349,7 @@ impl App {
             let _ = KillTimer(Some(hwnd), T_FORA);
             let _ = KillTimer(Some(hwnd), T_ABA);
             SetCoalescableTimer(Some(hwnd), T_LEITURA, if abre { 1000 } else { 2000 }, None, if abre { 50 } else { 200 });
-            if matches!(v, Vista::Editor | Vista::Mostrar | Vista::Tema) { self.inicio = inicio::ligado(); SetTimer(Some(hwnd), T_FORA, 80, None); }
+            if matches!(v, Vista::Editor | Vista::Mostrar | Vista::Programar | Vista::Tema) { self.inicio = inicio::ligado(); SetTimer(Some(hwnd), T_FORA, 80, None); }
             if v == Vista::Alerta { SetTimer(Some(hwnd), T_ALERTA, match self.alerta.tipo { TipoAlerta::Recurso => 6000, TipoAlerta::Mic => 1800, TipoAlerta::Abas | TipoAlerta::Liberou | TipoAlerta::Atualizada => 5000, TipoAlerta::Claude(_) => 8000, _ => 12000 }, None); }
         }
         if abre && !abria {
@@ -364,6 +376,8 @@ impl App {
         self.procura_versao();
         self.le_servicos();
         self.le_limites();
+        self.segura_acordado();
+        if self.vez % 15 == 0 { self.vigia_limites() }
         if self.vista == Vista::Repouso {
             if std::mem::take(&mut self.apara) {
                 // Já fechada há uns segundos: devolve ao Windows os caches de texto e desenho.
@@ -493,7 +507,7 @@ impl App {
                     }
                 }
                 Evento::Entrou => self.entrando = None,
-                Evento::Limites(l) => if self.cfg.limites { self.muda_tamanho(|a| a.limites = limites::junta(std::mem::take(&mut a.limites), l)) },
+                Evento::Limites(l) => if self.cfg.limites { self.muda_tamanho(|a| a.limites = limites::junta(std::mem::take(&mut a.limites), l)); self.vigia_limites() },
                 Evento::Servicos(l) => self.chegaram_servicos(l),
                 Evento::Trocou(Ok(())) => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
                 Evento::Trocou(Err(m)) => {
@@ -568,7 +582,19 @@ impl App {
             },
             Acao::ClaudeVai(n) => { if !self.claude.abre(n) { self.avisa(hwnd, "Não achei a janela dessa sessão".into()) } return self.vai(hwnd, Vista::Repouso) }
             Acao::Claude => { let liga = !self.tem_claude(); self.avisa(hwnd, if liga { "Ligando os avisos…" } else { "Desligando os avisos…" }.into()); claude::muda(&self.saida, liga) }
-            Acao::Limites => { self.cfg.limites = !self.cfg.limites; self.cfg.salva(); (self.limites, self.lim_em, self.lim_pergunta) = Default::default(); self.aba_claude() }
+            Acao::Limites => { self.cfg.limites = !self.cfg.limites; self.cfg.salva(); (self.limites, self.lim_em, self.lim_pergunta, self.vigia_lim) = Default::default(); self.aba_claude() }
+            // Estas duas dependem das de cima: ligar uma liga a outra.
+            Acao::LimAvisa => {
+                self.cfg.limite_avisa = !(self.cfg.limite_avisa && self.cfg.limites);
+                self.vigia_lim = Default::default();
+                self.cfg.salva();
+                if self.cfg.limite_avisa && !self.cfg.limites { self.clica(hwnd, Acao::Limites) }
+            }
+            Acao::Acordado => {
+                self.cfg.acordado = !(self.cfg.acordado && self.tem_claude());
+                self.cfg.salva();
+                if self.cfg.acordado && !self.tem_claude() { self.clica(hwnd, Acao::Claude) }
+            }
             Acao::Entra(i) => if let Some(c) = self.limites.get(i).cloned() { self.entrando = Some(c.id.clone()); limites::entra(&self.saida, c) },
             // Marcar na ilha fechada também liga a leitura.
             Acao::LimPilula(i) => { if !self.cfg.limites && self.mostra(false, i) { self.cfg.limites = true; self.cfg.salva(); self.aba_claude() } else { let liga = !self.mostra(false, i); self.clica(hwnd, Acao::Marca(false, i)); if liga && !self.cfg.limites { self.clica(hwnd, Acao::Limites) } } }
@@ -1203,7 +1229,7 @@ fn main() -> Result<()> {
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
             alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
             servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0, busca: String::new(),
-            limites: Vec::new(), lim_em: None, lim_pergunta: None, entrando: None,
+            limites: Vec::new(), lim_em: None, lim_pergunta: None, entrando: None, vigia_lim: Default::default(), acordado: Default::default(),
             claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,

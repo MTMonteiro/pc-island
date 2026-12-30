@@ -14,6 +14,10 @@ const MARCA: usize = 0x50434943;
 const SEPARA: char = '\u{1f}';
 /// Uma sessão sem notícias há tanto tempo já foi embora sem avisar.
 const ESQUECE: Duration = Duration::from_secs(12 * 3600);
+/// Até quando uma sessão que diz trabalhar segura o PC acordado. Entre o pedido e o fim da resposta não chega nenhuma
+/// notícia, então o silêncio não prova nada: pouco tempo cortaria uma tarefa longa no meio. Mas a sessão morta sem o
+/// `SessionEnd` fica igual para sempre: 3 h cobrem quase toda tarefa e, no pior caso, custam 3 h de PC ligado, não a noite.
+const SEGURA: Duration = Duration::from_secs(3 * 3600);
 pub const MAX: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -147,10 +151,14 @@ impl Sessoes {
         self.na_frente = 0;
         for s in self.v.iter_mut().filter(|s| s.novo && s.onde.exe() == exe) {
             s.novo = false;
-            if s.estado == Estado::Espera { (s.estado, s.texto) = (Estado::Trabalha, String::new()) }
+            // A resposta dada ali é uma notícia: o trabalho recomeça a contar daqui.
+            if s.estado == Estado::Espera { (s.estado, s.texto, s.visto) = (Estado::Trabalha, String::new(), Instant::now()) }
         }
         true
     }
+    /// Quantas sessões trabalham de verdade agora: é o que segura o PC acordado. Quem espera por você não conta.
+    pub fn trabalhando(&self) -> usize { self.trabalhando_em(Instant::now()) }
+    fn trabalhando_em(&self, agora: Instant) -> usize { self.v.iter().filter(|s| s.estado == Estado::Trabalha && agora.saturating_duration_since(s.visto) < SEGURA).count() }
     pub fn novas(&self) -> usize { self.v.iter().filter(|s| s.novo).count() }
     pub fn acha(&self, n: u32) -> Option<&Sessao> { self.v.iter().find(|s| s.n == n) }
     /// Quem espera por você primeiro, depois o que mudou por último.
@@ -347,6 +355,29 @@ mod testes {
         assert_eq!(s.ordem()[0].texto, "Chegou ao limite de uso");
         assert_eq!(manda(&mut s, r#"{"hook_event_name":"SessionEnd","session_id":"a"}"#), Efeito::Muda);
         assert_eq!(s.v.len(), 1);
+    }
+
+    #[test]
+    fn so_quem_trabalha_segura_o_pc() {
+        let mut s = Sessoes::default();
+        let ev = |e: &str, id: &str| format!(r#"{{"hook_event_name":"{e}","session_id":"{id}","tool_name":"ExitPlanMode","error":"x"}}"#);
+        assert_eq!(s.trabalhando(), 0);
+        for id in ["a", "b", "c", "d"] { manda(&mut s, &ev("UserPromptSubmit", id)); }
+        assert_eq!(s.trabalhando(), 4);
+        for (e, id, n) in [("Stop", "a", 3), ("StopFailure", "b", 2), ("PermissionRequest", "c", 1), ("PostToolUse", "c", 2), ("SessionEnd", "c", 1)] { manda(&mut s, &ev(e, id)); assert_eq!(s.trabalhando(), n, "{e}") }
+        // A "d" morreu sem avisar: segura até o limite, e uma notícia nova recomeça a conta.
+        let visto = s.v.iter().find(|s| s.id == "d").unwrap().visto;
+        let min = |m: u64| visto + Duration::from_secs(m * 60);
+        assert_eq!([s.trabalhando_em(min(179)), s.trabalhando_em(min(180)), s.trabalhando_em(min(9999))], [1, 0, 0]);
+        s.v.iter_mut().find(|s| s.id == "d").unwrap().visto = min(170);
+        assert_eq!(s.trabalhando_em(min(300)), 1);
+        // Respondida no app dela, a que esperava volta a trabalhar, e o tempo parado não conta.
+        manda(&mut s, &ev("PermissionRequest", "d"));
+        let antes = Instant::now();
+        for _ in 0..3 { s.olha("claude.exe"); }
+        let d = s.v.iter().find(|s| s.id == "d").unwrap();
+        assert!(d.estado == Estado::Trabalha && d.visto >= antes);
+        assert_eq!(s.trabalhando(), 1);
     }
 
     #[test]

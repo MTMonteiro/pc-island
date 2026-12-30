@@ -50,6 +50,8 @@ impl Limite {
         let h = hoje();
         match self.volta { Some(t) if t <= h => (0.0, "renovado".into()), Some(t) => (self.pct, format!("renova {}", quando(t, h, fuso()))), None => (self.pct, String::new()) }
     }
+    /// Só o número, para quem já sabe a hora.
+    fn vale(&self, hoje: i64) -> f32 { if self.volta.is_some_and(|t| t <= hoje) { 0.0 } else { self.pct } }
 }
 
 fn num(json: &str, n: Option<&No>) -> Option<f64> { n.and_then(|n| json[n.ini..n.fim].parse().ok()) }
@@ -177,6 +179,122 @@ pub fn principal(c: &Conta) -> Option<f32> {
     c.limites.first().map(|l| if pior >= 80.0 { pior } else { pct(l) })
 }
 
+/// O limite mais perto de acabar.
+fn aperto(c: &Conta, hoje: i64) -> Option<f32> { c.limites.iter().map(|l| l.vale(hoje)).reduce(f32::max) }
+
+/// A conta com mais espaço, pelo limite mais apertado de cada uma. `None` se não há duas para comparar.
+pub fn mais_folga(contas: &[Conta]) -> Option<usize> { mais_folga_em(contas, hoje()) }
+fn mais_folga_em(contas: &[Conta], hoje: i64) -> Option<usize> {
+    let v: Vec<(usize, f32)> = contas.iter().enumerate().filter_map(|(n, c)| Some((n, aperto(c, hoje)?))).collect();
+    if v.len() < 2 { return None }
+    v.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0)
+}
+
+/// Um aviso pronto para a ilha.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Recado { pub titulo: String, pub texto: String }
+
+/// A partir de quanto avisar, e de novo.
+const NIVEIS: [f32; 2] = [80.0, 95.0];
+/// A hora da volta oscila um pouco de uma leitura para outra. A menor janela dura 5 h: meia hora nunca junta duas.
+const TREMOR: i64 = 1800;
+/// Quantos pontos a menos a outra conta precisa ter para valer a troca.
+const VANTAGEM: f32 = 25.0;
+/// Só sugere uma conta lida há pouco: a que perdeu o login guarda números velhos, que parecem renovados.
+const FRESCA: i64 = 3600;
+
+/// O que já se sabe da janela atual de um limite. `aviso` é quantos dos `NIVEIS` já foram ditos.
+struct Janela { conta: String, limite: String, volta: Option<i64>, pct: f32, aviso: usize, acabou: bool }
+
+impl Janela {
+    fn nova(c: &Conta, l: &Limite) -> Janela { Janela { conta: c.id.clone(), limite: l.nome.clone(), volta: l.volta, pct: l.pct, aviso: 0, acabou: false } }
+    /// A leitura já é de outra janela? `None` se é de uma mais antiga que esta.
+    fn trocou(&self, l: &Limite, hoje: i64) -> Option<bool> {
+        match (self.volta, l.volta) {
+            (Some(a), Some(b)) if (a - b).abs() <= TREMOR => Some(false),
+            (Some(a), Some(b)) if b < a && b <= hoje => None,
+            // Com a hora mudada antes de a janela acabar, só é outra se o uso caiu: dentro de uma janela ele não desce.
+            (Some(a), Some(_)) => Some(a <= hoje || l.pct < self.pct),
+            // Sem hora para comparar, só uma queda grande diz que recomeçou.
+            _ => Some(l.pct + 40.0 < self.pct),
+        }
+    }
+}
+
+/// Compara cada leitura com as anteriores e diz o que merece aviso: um limite que encheu, ou um cheio que voltou.
+/// Chame também sem leitura nova, com as mesmas contas: é a hora que passa que renova.
+#[derive(Default)]
+pub struct Vigia { janelas: Vec<Janela>, lidos: Vec<(String, i64)> }
+
+impl Vigia {
+    pub fn ve(&mut self, contas: &[Conta]) -> Vec<Recado> { self.ve_em(contas, hoje(), fuso()) }
+
+    fn ve_em(&mut self, contas: &[Conta], hoje: i64, fuso: i64) -> Vec<Recado> {
+        let mut r = Vec::new();
+        for (n, c) in contas.iter().enumerate().filter(|(_, c)| !c.limites.is_empty()) {
+            let (mut subiu, mut voltou): (Vec<&Limite>, Vec<String>) = Default::default();
+            // Uma conta que some e volta pode trazer números mais velhos que os já vistos: deles não se conclui nada.
+            let nova = match self.lidos.iter_mut().find(|x| x.0 == c.id) { Some(x) => { let nova = c.lido >= x.1; x.1 = x.1.max(c.lido); nova } None => { self.lidos.push((c.id.clone(), c.lido)); true } };
+            for l in c.limites.iter().filter(|_| nova) {
+                let i = self.janelas.iter().position(|j| j.conta == c.id && j.limite == l.nome).unwrap_or_else(|| { self.janelas.push(Janela::nova(c, l)); self.janelas.len() - 1 });
+                let j = &mut self.janelas[i];
+                match j.trocou(l, hoje) {
+                    None => continue,
+                    Some(true) => {
+                        // Se a janela nova já está cheia, "pode continuar" seria mentira: fica só o aviso dela.
+                        if j.aviso > 0 && !j.acabou && l.vale(hoje) < NIVEIS[0] { voltou.push(l.nome.clone()) }
+                        *j = Janela::nova(c, l);
+                    }
+                    Some(false) => if !j.acabou { (j.volta, j.pct) = (l.volta.or(j.volta), l.pct) },
+                }
+                if j.acabou || j.volta.is_some_and(|t| t <= hoje) { continue }
+                let nivel = NIVEIS.iter().filter(|x| l.pct >= **x).count();
+                if nivel > j.aviso { j.aviso = nivel; subiu.push(l) }
+            }
+            // Passou da hora. Quem já chegou aqui vencido, sem aviso nenhum, acaba calado.
+            for j in self.janelas.iter_mut().filter(|j| j.conta == c.id && !j.acabou && j.volta.is_some_and(|t| t <= hoje)) {
+                j.acabou = true;
+                if j.aviso > 0 { voltou.push(j.limite.clone()) }
+            }
+            if !voltou.is_empty() { r.push(Recado { titulo: format!("{} renovou", rotulo(n)), texto: liberado(c, &voltou, hoje) }) }
+            if !subiu.is_empty() { r.push(encheu(contas, n, subiu, hoje, fuso)) }
+        }
+        r
+    }
+}
+
+/// "Semana, Fable" no meio de uma frase: "semana do Fable".
+fn dito(nome: &str) -> String { nome.to_lowercase().split_once(", ").map_or_else(|| nome.to_lowercase(), |(a, _)| format!("{a} do {}", &nome[a.len() + 2..])) }
+fn maiuscula(s: &str) -> String { let mut c = s.chars(); c.next().map_or(String::new(), |p| p.to_uppercase().chain(c).collect()) }
+
+/// "Sessão liberada, pode continuar", a não ser que outro limite ainda segure a conta.
+fn liberado(c: &Conta, voltou: &[String], hoje: i64) -> String {
+    let nomes: Vec<String> = voltou.iter().map(|v| dito(v)).collect();
+    let s = if nomes.len() > 1 { "s" } else { "" };
+    let frase = maiuscula(&match nomes.split_last() { Some((u, a)) if !a.is_empty() => format!("{} e {u} liberada{s}", a.join(", ")), _ => format!("{} liberada{s}", nomes.concat()) });
+    // O limite de um modelo só não para a conta: dá para usar os outros.
+    match c.limites.iter().find(|l| !voltou.contains(&l.nome) && !l.nome.contains(',') && l.vale(hoje) >= NIVEIS[1]) { Some(l) => format!("{frase}, mas a {} está em {:.0}%", dito(&l.nome), l.pct), None => format!("{frase}, pode continuar") }
+}
+
+/// Um aviso só por conta, com o mais apertado na frente.
+fn encheu(contas: &[Conta], n: usize, mut subiu: Vec<&Limite>, hoje: i64, fuso: i64) -> Recado {
+    subiu.sort_by(|a, b| b.pct.total_cmp(&a.pct));
+    let (pior, varios) = (subiu[0], subiu.len() > 1);
+    let titulo = if varios { format!("{}: {}", rotulo(n), subiu.iter().map(|l| format!("{} {:.0}%", dito(&l.nome), l.pct)).collect::<Vec<_>>().join(", ")) } else { format!("{} em {:.0}% da {}", rotulo(n), pior.pct, dito(&pior.nome)) };
+    let mut partes: Vec<String> = pior.volta.map(|t| { let q = quando(t, hoje, fuso); if varios { format!("{} renova {q}", maiuscula(&dito(&pior.nome))) } else { format!("Renova {q}") } }).into_iter().collect();
+    if let Some(o) = saida(contas, n, hoje) { partes.push(format!("{} tem mais folga", rotulo(o))) }
+    if partes.is_empty() { partes.push("Está perto do limite".into()) }
+    Recado { titulo, texto: partes.join(". ") }
+}
+
+/// Outra conta para onde vale ir: folgada na sessão e na semana, com números de agora.
+fn saida(contas: &[Conta], n: usize, hoje: i64) -> Option<usize> {
+    let meu = aperto(&contas[n], hoje)?;
+    let tem = |c: &Conta, nome: &str| c.limites.iter().any(|l| l.nome == nome);
+    contas.iter().enumerate().filter(|(i, c)| *i != n && hoje - c.lido <= FRESCA && tem(c, "Sessão") && tem(c, "Semana"))
+        .filter_map(|(i, c)| Some((i, aperto(c, hoje)?))).filter(|(_, p)| p + VANTAGEM <= meu).min_by(|a, b| a.1.total_cmp(&b.1)).map(|a| a.0)
+}
+
 /// Nos testes, números de mentira: as capturas podem ser publicadas.
 fn exemplo() -> Vec<Conta> {
     let l = |n: &str, pct, h: i64| Limite { nome: n.into(), pct, volta: Some(hoje() + h * 3600) };
@@ -227,6 +345,135 @@ mod testes {
         let r = junta(r, vec![c("b", 7, &[4.0]), c("a", 3, &[9.0])]);
         assert_eq!(r.iter().map(|c| (c.id.as_str(), c.lido)).collect::<Vec<_>>(), [("a", 9), ("b", 7)], "a leitura velha não apaga a nova, e quem saiu some");
         assert_eq!([principal(&c("a", 0, &[12.0, 50.0])), principal(&c("a", 0, &[12.0, 87.0])), principal(&c("a", 0, &[]))], [Some(12.0), Some(87.0), None]);
+    }
+    // Quarta, 30/12/2026, 10:30 em Brasília.
+    const H: i64 = 1_798_637_400;
+    /// Uma conta lida agora, com (nome, %, daqui a quantos minutos volta).
+    fn conta(id: &str, lido: i64, l: &[(&str, f32, i64)]) -> Conta { Conta { id: id.into(), nome: String::new(), email: String::new(), perfil: String::new(), onde: "", lido, limites: l.iter().map(|(n, p, m)| Limite { nome: n.to_string(), pct: *p, volta: Some(H + m * 60) }).collect() } }
+    /// O que o vigia diz `m` minutos depois de `H`, como "título | texto".
+    fn diz(v: &mut Vigia, m: i64, contas: &[Conta]) -> Vec<String> { v.ve_em(contas, H + m * 60, -10800).into_iter().map(|r| format!("{} | {}", r.titulo, r.texto)).collect() }
+    /// Uma conta só, lida na hora em que se pergunta.
+    fn uma(v: &mut Vigia, m: i64, l: &[(&str, f32, i64)]) -> Vec<String> { diz(v, m, &[conta("a", H + m * 60, l)]) }
+    const NADA: [&str; 0] = [];
+
+    #[test]
+    fn avisa_em_80_e_95_uma_vez_por_janela() {
+        let mut v = Vigia::default();
+        for (m, pct, sai) in [(0, 79.9, None), (1, 82.0, Some("Claude em 82% da sessão | Renova às 13:40")), (2, 83.0, None), (3, 79.0, None), (4, 81.0, None), (5, 95.0, Some("Claude em 95% da sessão | Renova às 13:40")), (6, 100.0, None), (7, 94.0, None), (8, 96.0, None)] {
+            assert_eq!(uma(&mut v, m, &[("Sessão", pct, 190)]), sai.into_iter().collect::<Vec<_>>(), "{pct}");
+        }
+        // Um pulo por cima dos dois níveis é um aviso só.
+        let mut v = Vigia::default();
+        assert_eq!(uma(&mut v, 0, &[("Semana", 40.0, 8250)]), NADA);
+        assert_eq!(uma(&mut v, 1, &[("Semana", 97.0, 8250)]), ["Claude em 97% da semana | Renova ter às 4:00"]);
+        assert_eq!(uma(&mut v, 2, &[("Semana", 98.0, 8250)]), NADA);
+    }
+    #[test]
+    fn a_hora_da_volta_oscila() {
+        let mut v = Vigia::default();
+        assert_eq!(uma(&mut v, 0, &[("Sessão", 85.0, 60)]).len(), 1);
+        for (m, volta) in [(1, 61), (2, 59), (3, 70), (4, 50), (5, 60)] { assert_eq!(uma(&mut v, m, &[("Sessão", 86.0, volta)]), NADA, "{volta}") }
+        assert_eq!(uma(&mut v, 60, &[("Sessão", 86.0, 60)]), ["Claude renovou | Sessão liberada, pode continuar"]);
+        // A mesma janela, com a hora empurrada para a frente, não volta a encher nem a renovar.
+        for m in [60, 61, 63, 70] { assert_eq!(uma(&mut v, m, &[("Sessão", 97.0, 62)]), NADA) }
+        // Mudou muito a hora, mas a janela não acabou nem o uso caiu: ainda é a mesma.
+        let mut v = Vigia::default();
+        assert_eq!(uma(&mut v, 0, &[("Semana", 85.0, 3000)]).len(), 1);
+        assert_eq!(uma(&mut v, 1, &[("Semana", 85.0, 3100)]), NADA);
+        assert_eq!(uma(&mut v, 2, &[("Semana", 85.0, 2900)]), NADA);
+    }
+    #[test]
+    fn avisa_quando_o_que_encheu_renova() {
+        // Pela hora, mesmo sem leitura nova.
+        let mut v = Vigia::default();
+        let c = [conta("a", H, &[("Sessão", 85.0, 60), ("Semana", 30.0, 3000)])];
+        assert_eq!(diz(&mut v, 0, &c).len(), 1);
+        assert_eq!(diz(&mut v, 59, &c), NADA);
+        assert_eq!(diz(&mut v, 60, &c), ["Claude renovou | Sessão liberada, pode continuar"]);
+        assert_eq!(diz(&mut v, 61, &c), NADA);
+        // A janela nova não repete o aviso, e enche de novo por conta própria.
+        assert_eq!(uma(&mut v, 90, &[("Sessão", 3.0, 390)]), NADA);
+        assert_eq!(uma(&mut v, 200, &[("Sessão", 81.0, 390)]), ["Claude em 81% da sessão | Renova às 17:00"]);
+        // Pela janela nova: a hora passou enquanto o PC dormia, ou renovou antes da hora.
+        assert_eq!(uma(&mut v, 700, &[("Sessão", 5.0, 900)]), ["Claude renovou | Sessão liberada, pode continuar"]);
+        assert_eq!(uma(&mut v, 701, &[("Sessão", 90.0, 900)]).len(), 1);
+        assert_eq!(uma(&mut v, 702, &[("Sessão", 0.0, 1002)]), ["Claude renovou | Sessão liberada, pode continuar"]);
+        // Quem não chegou a 80% renova calado.
+        assert_eq!(uma(&mut v, 703, &[("Sessão", 79.0, 1002)]), NADA);
+        assert_eq!(uma(&mut v, 1002, &[("Sessão", 79.0, 1002)]), NADA);
+        // Voltou e já encheu: só o aviso novo.
+        let mut v = Vigia::default();
+        assert_eq!(uma(&mut v, 0, &[("Sessão", 85.0, 60)]).len(), 1);
+        assert_eq!(uma(&mut v, 300, &[("Sessão", 88.0, 400)]), ["Claude em 88% da sessão | Renova às 17:10"]);
+    }
+    #[test]
+    fn sem_a_hora_da_volta() {
+        let l = |pct| [Conta { limites: vec![Limite { nome: "Sessão".into(), pct, volta: None }], ..conta("a", H, &[]) }];
+        let mut v = Vigia::default();
+        assert_eq!(diz(&mut v, 0, &l(85.0)), ["Claude em 85% da sessão | Está perto do limite"]);
+        assert_eq!(diz(&mut v, 1, &l(78.0)), NADA);
+        assert_eq!(diz(&mut v, 2, &l(86.0)), NADA);
+        assert_eq!(diz(&mut v, 3, &l(0.0)), ["Claude renovou | Sessão liberada, pode continuar"]);
+        // Passada a hora, a leitura vem zerada e sem hora até alguém usar.
+        let mut v = Vigia::default();
+        assert_eq!(uma(&mut v, 0, &[("Sessão", 85.0, 60)]).len(), 1);
+        assert_eq!(diz(&mut v, 61, &[Conta { lido: H + 3660, ..l(0.0)[0].clone() }]), ["Claude renovou | Sessão liberada, pode continuar"]);
+        assert_eq!(uma(&mut v, 70, &[("Sessão", 2.0, 370)]), NADA);
+        assert_eq!(uma(&mut v, 80, &[("Sessão", 80.0, 370)]).len(), 1);
+    }
+    #[test]
+    fn a_primeira_leitura() {
+        // Cheio ao abrir merece aviso; o que renovou antes, não.
+        assert_eq!(uma(&mut Vigia::default(), 0, &[("Sessão", 96.0, 60), ("Semana", 20.0, 3000)]), ["Claude em 96% da sessão | Renova às 11:30"]);
+        let mut v = Vigia::default();
+        for m in [0, 1] { assert_eq!(uma(&mut v, m, &[("Sessão", 96.0, -5), ("Semana", 20.0, 3000)]), NADA) }
+        assert_eq!(uma(&mut v, 2, &[("Sessão", 4.0, 302), ("Semana", 20.0, 3000)]), NADA);
+    }
+    #[test]
+    fn varios_limites_num_aviso_so() {
+        let mut v = Vigia::default();
+        assert_eq!(uma(&mut v, 0, &[("Sessão", 82.0, 190), ("Semana", 96.0, 8250), ("Semana, Fable", 10.0, 8250)]), ["Claude: semana 96%, sessão 82% | Semana renova ter às 4:00"]);
+        assert_eq!(uma(&mut v, 1, &[("Sessão", 83.0, 190), ("Semana", 96.0, 8250), ("Semana, Fable", 84.0, 8250)]), ["Claude em 84% da semana do Fable | Renova ter às 4:00"]);
+        // A sessão volta, mas a semana ainda segura a conta.
+        assert_eq!(uma(&mut v, 190, &[("Sessão", 83.0, 190), ("Semana", 96.0, 8250), ("Semana, Fable", 84.0, 8250)]), ["Claude renovou | Sessão liberada, mas a semana está em 96%"]);
+        assert_eq!(uma(&mut v, 8250, &[("Sessão", 5.0, 8400), ("Semana", 96.0, 8250), ("Semana, Fable", 84.0, 8250)]), ["Claude renovou | Semana e semana do Fable liberadas, pode continuar"]);
+        // Um volta e outro enche na mesma leitura: são duas notícias.
+        let mut v = Vigia::default();
+        assert_eq!(uma(&mut v, 0, &[("Sessão", 85.0, 60), ("Semana", 79.0, 8250)]).len(), 1);
+        assert_eq!(uma(&mut v, 61, &[("Sessão", 0.0, 361), ("Semana", 80.0, 8250)]), ["Claude renovou | Sessão liberada, pode continuar", "Claude em 80% da semana | Renova ter às 4:00"]);
+    }
+    #[test]
+    fn varias_contas_e_a_que_some() {
+        let mut v = Vigia::default();
+        let (a, b, z) = (conta("a", H, &[("Sessão", 20.0, 100), ("Semana", 50.0, 8250)]), conta("b", H, &[("Sessão", 82.0, 190), ("Semana", 40.0, 8250)]), conta("z", 0, &[]));
+        assert_eq!(diz(&mut v, 0, &[a.clone(), b.clone(), z.clone()]), ["Claude 2 em 82% da sessão | Renova às 13:40. Claude tem mais folga"]);
+        // Some, perde os limites, muda de lugar e volta: nada se repete.
+        for contas in [vec![a.clone()], vec![], vec![a.clone(), Conta { limites: vec![], ..b.clone() }], vec![b.clone(), a.clone()], vec![a.clone(), b.clone()]] { assert_eq!(diz(&mut v, 1, &contas), NADA) }
+        // Volta com números velhos, da janela anterior ou desta: não desfazem o que já se sabia.
+        for velha in [conta("b", H - 9000, &[("Sessão", 97.0, -5)]), conta("b", H - 60, &[("Sessão", 10.0, 190)]), conta("b", H - 60, &[("Sessão", 99.0, 900)])] { assert_eq!(diz(&mut v, 2, &[a.clone(), velha]), NADA) }
+        assert_eq!(diz(&mut v, 3, &[a.clone(), b.clone()]), NADA);
+        // Renovou enquanto estava fora: avisa quando volta, uma vez.
+        assert_eq!(diz(&mut v, 200, std::slice::from_ref(&a)), NADA);
+        assert_eq!(diz(&mut v, 201, &[a.clone(), b.clone()]), ["Claude 2 renovou | Sessão liberada, pode continuar"]);
+        assert_eq!(diz(&mut v, 202, &[a, b]), NADA);
+    }
+    #[test]
+    fn so_sugere_conta_bem_mais_folgada() {
+        let texto = |outra: Conta| Vigia::default().ve_em(&[conta("b", H, &[("Sessão", 82.0, 190), ("Semana", 40.0, 8250)]), outra], H, -10800)[0].texto.clone();
+        let com = |s, m| conta("a", H, &[("Sessão", s, 100), ("Semana", m, 8250)]);
+        assert_eq!(texto(com(57.0, 10.0)), "Renova às 13:40. Claude 2 tem mais folga");
+        for (outra, por) in [(com(58.0, 10.0), "sessão parecida"), (com(5.0, 70.0), "semana apertada"), (conta("a", H, &[("Sessão", 5.0, 100)]), "semana desconhecida"), (conta("a", H - 4000, &[("Sessão", 5.0, 100), ("Semana", 5.0, 8250)]), "leitura velha"), (conta("a", H, &[]), "sem limites")] { assert_eq!(texto(outra), "Renova às 13:40", "{por}") }
+    }
+    #[test]
+    fn a_conta_com_mais_folga() {
+        let c = |s, m| conta("x", H, &[("Sessão", s, 100), ("Semana", m, 8250)]);
+        let f = |v: &[Conta]| mais_folga_em(v, H);
+        assert_eq!([f(&[]), f(&[c(1.0, 1.0)]), f(&[c(1.0, 1.0), conta("z", H, &[])])], [None; 3]);
+        assert_eq!(f(&[c(5.0, 90.0), conta("z", H, &[]), c(60.0, 50.0)]), Some(2), "vale o limite mais apertado");
+        assert_eq!(f(&[c(50.0, 50.0), c(50.0, 10.0)]), Some(0), "no empate, a primeira");
+        assert_eq!(f(&[c(50.0, 50.0), conta("y", H, &[("Sessão", 99.0, -1), ("Semana", 10.0, 8250)])]), Some(1), "o que já renovou não pesa");
+        assert_eq!(mais_folga(&exemplo()), Some(0));
+        assert_eq!(Vigia::default().ve(&exemplo()).len(), 1);
     }
     /// Pergunta de verdade, e mostra sem dizer de quem são. Não roda sozinho.
     #[test]
