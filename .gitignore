@@ -8,3 +8,6 @@ target/
 
 # Chaves (a da extensão nunca entra aqui)
 *.pem
+
+# Pacote da loja, montado por loja/monta.py
+loja/*.zip
