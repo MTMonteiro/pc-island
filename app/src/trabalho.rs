@@ -25,12 +25,20 @@ impl Linha {
     pub fn valor(&self, por: Por) -> f32 { match por { Por::Cpu => self.cpu, Por::Mem => self.mem, Por::Gpu(_) => self.gpu } }
 }
 
-pub enum Pedido { Lista(Por), Alerta(Por), Wsl, Solta }
+pub enum Pedido {
+    Lista(Por), Alerta(Por), Wsl, Solta,
+    /// Mede os programas durante um pico, esquece a medida anterior quando ele acaba, e guarda a lista no disco.
+    #[allow(dead_code)] Picos,
+    #[allow(dead_code)] SoltaPicos,
+    #[allow(dead_code)] GravaPicos(String),
+}
 
 pub enum Evento {
     Lista { por: Por, linhas: Vec<Linha>, procs: usize, wsl: Option<f32> },
     Alerta { por: Por, linha: Option<Linha> },
     Wsl(Option<f32>),
+    /// Os programas mais pesados desde a medida anterior: nome, % do PC inteiro e GB.
+    #[allow(dead_code)] Picos(Vec<(String, f32, f32)>),
     /// Fim de uma ação no WSL: estado final e o que dizer.
     WslFim(Option<f32>, String),
     Aviso(String),
@@ -75,9 +83,13 @@ fn mem_wsl(g: &[Grupo]) -> Option<f32> { g.iter().find(|g| eh_wsl(&g.exe)).map(|
 
 fn laco(rp: Receiver<Pedido>, s: Saida) {
     let mut p = Processos::default();
+    let mut marca = Marca::default();
     while let Ok(ped) = rp.recv() {
         match ped {
             Pedido::Solta => p.solta(),
+            Pedido::Picos => s.manda(Evento::Picos(amostra(&mut p, &mut marca))),
+            Pedido::SoltaPicos => marca = Marca::default(),
+            Pedido::GravaPicos(t) => crate::picos::grava(&t),
             Pedido::Wsl => { let w = mem_wsl(&p.le()); p.solta(); s.manda(Evento::Wsl(w)) }
             Pedido::Lista(por) => { let (linhas, procs, wsl) = lista(&mut p, por); s.manda(Evento::Lista { por, linhas, procs, wsl }) }
             Pedido::Alerta(por) => {
@@ -115,6 +127,39 @@ fn lista(p: &mut Processos, por: Por) -> (Vec<Linha>, usize, Option<f32>) {
     l.sort_by(|a, b| b.valor(por).total_cmp(&a.valor(por)));
     l.truncate(5);
     (l, procs, wsl)
+}
+
+/// Os mais pesados em processador e em memória. Na primeira vez não há com o que comparar, e a CPU vem zerada.
+fn amostra(p: &mut Processos, m: &mut Marca) -> Vec<(String, f32, f32)> {
+    let mut v = p.le_desde(m);
+    v.retain(|g| g.exe != "pc-island.exe");
+    // A memória comprimida é o Windows se virando com a falta dela, e não a causa.
+    for g in v.iter_mut().filter(|g| g.exe == "Memory Compression") { g.mem = 0 }
+    v.sort_by(|a, b| b.mem.cmp(&a.mem));
+    let leve = v.get(5).map_or(0, |g| g.mem);
+    v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    let mut l: Vec<(String, f32, f32)> = Vec::new();
+    for (_, g) in v.iter().enumerate().filter(|(i, g)| (*i < 6 && g.cpu > 0.0) || g.mem > leve) {
+        let nome = conhecido(&g.exe).map_or_else(|| p.rotulo(g).nome, String::from);
+        let gb = g.mem as f32 / GB;
+        match l.iter_mut().find(|x| x.0 == nome) { Some(x) => { x.1 += g.cpu; x.2 += gb } None => l.push((nome, g.cpu, gb)) }
+    }
+    // Com a ilha fechada ninguém mais usa o espaço da leitura.
+    if p.nova() { p.solta() }
+    l
+}
+
+/// Os do Windows que costumam pesar e cujo nome não diz nada, ou que não deixam nem perguntar.
+fn conhecido(exe: &str) -> Option<&'static str> {
+    Some(match exe {
+        e if eh_wsl(e) => "WSL",
+        "MsMpEng.exe" | "MpDefenderCoreService.exe" | "MpCmdRun.exe" => "Antivírus do Windows",
+        "svchost.exe" => "Serviços do Windows",
+        "TiWorker.exe" | "TrustedInstaller.exe" | "MoUsoCoreWorker.exe" => "Atualização do Windows",
+        "SearchIndexer.exe" | "SearchProtocolHost.exe" | "SearchFilterHost.exe" => "Busca do Windows",
+        "System" | "Registry" | "Memory Compression" | "Secure System" => "Sistema do Windows",
+        _ => return None,
+    })
 }
 
 /// Pede para as janelas fecharem, espera até 3 segundos e só então força o que sobrou.
@@ -186,6 +231,25 @@ fn copia_mesmo(s: &str) -> Result<()> {
 #[cfg(test)]
 mod testes {
     use super::*;
+    #[test]
+    fn nomes_que_a_pessoa_entende() {
+        for (e, n) in [("vmmemWSL", Some("WSL")), ("MsMpEng.exe", Some("Antivírus do Windows")), ("chrome.exe", None)] { assert_eq!(conhecido(e), n) }
+    }
+
+    /// Mede de verdade, sem mexer em nada, e mostra quanto custa. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn amostra_agora() {
+        let (mut p, mut m) = (Processos::default(), Marca::default());
+        for n in 0..6 {
+            let t = Instant::now();
+            let v = amostra(&mut p, &mut m);
+            println!("AMOSTRA {n} em {:?}: soma {:.1}% {v:.1?}", t.elapsed(), v.iter().map(|x| x.1).sum::<f32>());
+            assert!(p.nova() && v.iter().all(|x| x.0 != "pc-island" && (n > 0 || x.1 == 0.0)));
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
     /// Usa a área de transferência de verdade e devolve o texto que estava nela. Não roda sozinho.
     #[test]
     #[ignore]

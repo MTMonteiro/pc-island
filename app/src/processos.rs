@@ -26,6 +26,10 @@ pub struct Processos {
     pdh: Option<Pdh>,
 }
 
+/// Uma leitura guardada à parte, para comparar daqui a pouco sem atrapalhar a lista de apps.
+#[derive(Default)]
+pub struct Marca { tempos: HashMap<u32, u64>, antes: u64 }
+
 struct Pdh { q: PDH_HQUERY, c: PDH_HCOUNTER }
 impl Drop for Pdh { fn drop(&mut self) { unsafe { PdhCloseQuery(self.q); } } }
 
@@ -62,7 +66,8 @@ impl Processos {
                 let g = grupos.entry(&b[ini..ini + len]).or_default();
                 g.mem += u64_(o + 8);
                 g.pids.push(pid);
-                if let (false, Some(a)) = (primeira, self.tempos.get(&pid)) { g.cpu += t.saturating_sub(*a) as f32 * 100.0 / dt }
+                // Quem não estava na leitura anterior nasceu depois dela: tudo que gastou foi neste intervalo.
+                if !primeira { g.cpu += t.saturating_sub(self.tempos.get(&pid).copied().unwrap_or(0)) as f32 * 100.0 / dt }
                 tempos.insert(pid, t);
             }
             let prox = u32_(o) as usize;
@@ -75,6 +80,15 @@ impl Processos {
         }).collect();
         self.tempos = tempos;
         self.antes = agora;
+        v
+    }
+
+    /// Uma leitura comparada com a da `Marca`, que passa a ser esta. A da lista de apps fica como estava.
+    pub fn le_desde(&mut self, m: &mut Marca) -> Vec<Grupo> {
+        let mut troca = |p: &mut Self| { std::mem::swap(&mut p.tempos, &mut m.tempos); std::mem::swap(&mut p.antes, &mut m.antes) };
+        troca(self);
+        let v = self.le();
+        troca(self);
         v
     }
 

@@ -14,6 +14,7 @@ mod json;
 mod leitura;
 mod limites;
 mod midia;
+mod picos;
 mod posicao;
 mod processos;
 mod sensores;
@@ -514,6 +515,7 @@ impl App {
                     if let Versao::Baixando(n) = std::mem::replace(&mut self.versao, Versao::Nada) { self.versao = Versao::Nova(n) }
                     if abre { self.avisa(hwnd, m.into()) } else { self.fila.push(Alerta { titulo: "A ilha não atualizou".into(), texto: m.into(), tipo: TipoAlerta::Versao }) }
                 }
+                Evento::Picos(_) => {}
                 Evento::Midia(m) => self.muda_tamanho(|a| a.midia = m),
                 Evento::Uso(u) => {
                     if u.mic.is_some() && self.uso.mic.is_none() { let _ = self.pede_som.send(som::Pedido::LeMic); }

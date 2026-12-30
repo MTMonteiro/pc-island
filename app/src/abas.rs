@@ -271,7 +271,7 @@ pub fn ponte() {
     }
 }
 
-fn pasta() -> Option<std::path::PathBuf> { Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("PC Island")) }
+pub(crate) fn pasta() -> Option<std::path::PathBuf> { Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("PC Island")) }
 
 fn grava(ext: &std::path::Path) -> Option<()> {
     std::fs::write(ext.join("fundo.js"), FUNDO).ok()?;
