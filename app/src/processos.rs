@@ -155,7 +155,7 @@ fn caminho_de(h: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&b[..n as usize]))
 }
 
-fn caminho(pid: u32) -> Option<String> {
+pub fn caminho(pid: u32) -> Option<String> {
     unsafe {
         let h = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
         caminho_de(*h)

@@ -2,7 +2,9 @@
 # Se já houver uma ilha aberta, usa ela; "f" no fim fecha.
 # Passos: "d x y" clique direito, "c x y" clique, "w ms" espera, "s nome" captura, "g x1 y x2" arrasta um controle,
 # "a x y X Y" arrasta a ilha do ponto x,y dela até X,Y da tela, "m x y" passa o mouse, "b x y" aperta sem soltar, "k texto" digita, "x 1" aciona um atalho, "y 116" aperta uma tecla, "p nome" mostra onde ela está.
-param([string]$Exe, [string]$Passos, [string]$Pasta, [string]$Dados = "$env:TEMP\pc-island-teste", [string]$Arg = "--fixa")
+param([string]$Exe, [string]$Passos, [string]$Pasta, [string]$Dados = "$env:TEMP\pc-island-teste", [string]$Arg = "--fixa",
+  # Uma ilha compilada com PC_ISLAND_SOM_TESTE nunca aparece na tela: use -Classe PCIslandTeste, e as capturas vêm dela mesma.
+  [string]$Classe = "PCIsland")
 Add-Type -A System.Drawing
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -13,11 +15,11 @@ public class J { public struct R { public int l,t,r,b; }
 [DllImport("user32")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); }
 "@
 [void][J]::SetProcessDpiAwarenessContext([IntPtr](-4))
-$h = [J]::FindWindow("PCIsland", "PC Island")
+$h = [J]::FindWindow($Classe, "PC Island")
 if ($h -eq [IntPtr]::Zero) {
   $env:APPDATA = $Dados
   $p = Start-Process $Exe $Arg -PassThru; Start-Sleep -Milliseconds 1500
-  $h = [J]::FindWindow("PCIsland", "PC Island"); if ($h -eq [IntPtr]::Zero) { "janela nao encontrada, codigo $($p.ExitCode)"; exit 1 }
+  $h = [J]::FindWindow($Classe, "PC Island"); if ($h -eq [IntPtr]::Zero) { "janela nao encontrada, codigo $($p.ExitCode)"; exit 1 }
 }
 function Manda($m, $x, $y, $w = 0) { [void][J]::PostMessage($h, $m, [IntPtr]$w, [IntPtr](([int]$y -shl 16) -bor [int]$x)) }
 foreach ($s in $Passos -split ';') { $a = $s.Trim() -split ' '
@@ -38,8 +40,14 @@ foreach ($s in $Passos -split ';') { $a = $s.Trim() -split ' '
     'p' { $r = New-Object J+R; [void][J]::GetWindowRect($h, [ref]$r); "{0,-26} x={1}..{2} y={3}..{4}" -f $a[1], $r.l, $r.r, $r.t, $r.b }
     'f' { [void][J]::PostMessage($h, 0x10, [IntPtr]0, [IntPtr]0); Start-Sleep -Milliseconds 600 }
     'w' { Start-Sleep -Milliseconds $a[1] }
-    's' { $r = New-Object J+R; [void][J]::GetWindowRect($h, [ref]$r); $b = New-Object Drawing.Bitmap ($r.r-$r.l),($r.b-$r.t)
+    's' { if ($Classe -ne "PCIsland") {
+            $bin = "$env:TEMP\pc-island-quadro.bin"; Remove-Item $bin -ErrorAction 0; [void][J]::PostMessage($h, 0x8009, [IntPtr]0, [IntPtr]0); Start-Sleep -Milliseconds 250
+            $v = [IO.File]::ReadAllBytes($bin); $w = [BitConverter]::ToInt32($v, 0); $t = [BitConverter]::ToInt32($v, 4)
+            $m = New-Object Drawing.Bitmap $w, $t, ([Drawing.Imaging.PixelFormat]::Format32bppPArgb); $d = $m.LockBits((New-Object Drawing.Rectangle 0,0,$w,$t), 2, $m.PixelFormat)
+            [Runtime.InteropServices.Marshal]::Copy($v, 8, $d.Scan0, $w * $t * 4); $m.UnlockBits($d)
+            $q = New-Object J+R; [void][J]::GetWindowRect($h, [ref]$q); $w = [Math]::Min($w, $q.r - $q.l); $t = [Math]::Min($t, $q.b - $q.t); $m = $m.Clone((New-Object Drawing.Rectangle 0,0,$w,$t), $m.PixelFormat); $m.Save("$Pasta\$($a[1]).png"); "$($a[1]) ${w}x$t"; continue }
+          $r = New-Object J+R; [void][J]::GetWindowRect($h, [ref]$r); $b = New-Object Drawing.Bitmap ($r.r-$r.l),($r.b-$r.t)
           $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.l,$r.t,0,0,$b.Size); $b.Save("$Pasta\$($a[1]).png"); "$($a[1]) $($r.l),$($r.t) $($r.r-$r.l)x$($r.b-$r.t)" }
   } }
 Start-Sleep -Milliseconds 100
-if ([J]::FindWindow("PCIsland", "PC Island") -eq [IntPtr]::Zero) { "ilha fechada" }
+if ([J]::FindWindow($Classe, "PC Island") -eq [IntPtr]::Zero) { "ilha fechada" }

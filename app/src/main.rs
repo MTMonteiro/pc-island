@@ -2,10 +2,14 @@
 #![windows_subsystem = "windows"]
 mod abas;
 mod atalhos;
+mod atualiza;
+mod claude;
 mod config;
 mod desenho;
 mod foco;
 mod inicio;
+mod jogo;
+mod json;
 mod leitura;
 mod midia;
 mod posicao;
@@ -20,6 +24,7 @@ use desenho::{Acao, Campo, Desenho, Qual, FOLGA, LARG};
 use leitura::{Gpu, Totais};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 use som::{Alvo, Volume};
@@ -39,6 +44,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const HIST: usize = 40;
+/// O nome da janela. A ilha de teste usa outro, para conviver com a de verdade.
+pub const CLASSE: &str = if som::SO.is_some() { "PCIslandTeste" } else { "PCIsland" };
+/// Um recado do Claude Code esperando na fila, e o pedido de foto dos testes.
+const WM_RECADO: u32 = WM_APP + 2;
+const WM_FOTO: u32 = WM_APP + 9;
 const T_LEITURA: usize = 1;
 const T_ABRE: usize = 2;
 const T_FECHA: usize = 3;
@@ -48,15 +58,19 @@ const T_FORA: usize = 6;
 const T_ABA: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Vista { Repouso, Alerta, Aberta, Som, Foco, Editor, Mostrar, Tema, Guia }
+pub enum Vista { Repouso, Alerta, Aberta, Som, Foco, Claude, Editor, Mostrar, Tema, Guia }
 impl Vista { pub fn grande(self) -> bool { !matches!(self, Vista::Repouso | Vista::Alerta) } }
 /// As abas do topo, na ordem em que aparecem. Tela nova: uma `Vista`, o desenho dela e uma linha aqui.
-pub const TELAS: &[(Vista, &str)] = &[(Vista::Aberta, "Uso"), (Vista::Som, "Som"), (Vista::Foco, "Foco")];
+pub const TELAS: &[(Vista, &str)] = &[(Vista::Aberta, "Uso"), (Vista::Som, "Som"), (Vista::Foco, "Foco"), (Vista::Claude, "Claude")];
+/// A aba do Claude, a última, só existe para quem ligou os avisos.
+static COM_CLAUDE: AtomicBool = AtomicBool::new(false);
 /// As abas da engrenagem.
 pub const AJUSTES: &[(Vista, &str)] = &[(Vista::Editor, "Geral"), (Vista::Mostrar, "Mostrar"), (Vista::Tema, "Aparência")];
 /// As abas que aparecem numa vista; vazio se ela não tem nenhuma.
-pub fn faixa(v: Vista) -> &'static [(Vista, &'static str)] { [TELAS, AJUSTES].into_iter().find(|f| f.iter().any(|t| t.0 == v)).unwrap_or(&[]) }
+pub fn faixa(v: Vista) -> &'static [(Vista, &'static str)] { [if COM_CLAUDE.load(Relaxed) { TELAS } else { &TELAS[..TELAS.len() - 1] }, AJUSTES].into_iter().find(|f| f.iter().any(|t| t.0 == v)).unwrap_or(&[]) }
 pub enum Wsl { Lendo, Ligado(f32), Parado, Ocupado(&'static str) }
+/// Em que pé está a busca por uma versão nova.
+pub enum Versao { Nada, Procurando, Nova(atualiza::Nova), Baixando(atualiza::Nova) }
 pub struct Item { pub chave: String, pub nome: String, pub curto: String }
 
 /// Uma linha da lista de volumes: um app ou uma aba.
@@ -70,7 +84,7 @@ impl Anim {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
-pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic }
+pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize), FimFoco, FimPausa, Mic, Claude(u32), Versao, Atualizada }
 /// O aviso que faz a ilha crescer sozinha.
 #[derive(Default)]
 pub struct Alerta { pub titulo: String, pub texto: String, pub tipo: TipoAlerta }
@@ -82,7 +96,9 @@ impl Alerta {
             TipoAlerta::Memoria => vec![("Liberar", Acao::Libera, true), ("Ver", Acao::Ver, false)],
             TipoAlerta::Abas | TipoAlerta::Liberou => vec![],
             TipoAlerta::Lembrete(_) => vec![("Ok", Acao::AvisoOk, true), ("Adiar 5 min", Acao::AvisoAdia, false)],
-            TipoAlerta::Mic => vec![],
+            TipoAlerta::Mic | TipoAlerta::Atualizada => vec![],
+            TipoAlerta::Claude(n) => vec![("Abrir", Acao::ClaudeVai(n), true)],
+            TipoAlerta::Versao => vec![("Atualizar", Acao::Atualiza, true), ("Depois", Acao::AvisoOk, false)],
             TipoAlerta::FimFoco => vec![("Ok", Acao::AvisoOk, true)],
             TipoAlerta::FimPausa => vec![("Começar", Acao::AvisoComeca, true), ("Depois", Acao::AvisoOk, false)],
         }
@@ -90,7 +106,7 @@ impl Alerta {
 }
 
 /// Um "Liberar memória" em andamento: a memória usada no começo e o que cada parte já respondeu.
-pub struct Libera { ini: Instant, antes: f32, abas: Option<usize>, outros: Option<(usize, bool)> }
+pub struct Libera { ini: Instant, antes: f32, abas: Option<usize>, outros: Option<(usize, bool)>, para_jogo: bool }
 /// Abas paradas há mais que isso descansam quando a pessoa pede memória na hora.
 const ABAS_JA: u32 = 10;
 
@@ -123,6 +139,9 @@ pub struct App {
     cheia_ha: u32, auto_em: Option<Instant>, auto_espera: bool,
     /// Atalho que está sendo gravado, e quais o Windows recusou.
     grava: Option<i32>, atalho_ruim: [bool; 3],
+    claude: claude::Sessoes, versao: Versao, procura_em: Instant,
+    /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
+    frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
     pede_som: Sender<som::Pedido>, abas: abas::Abas,
     pede: Sender<Pedido>, chega: Receiver<Evento>, saida: Saida,
 }
@@ -170,6 +189,51 @@ impl App {
         (a.de.0 + (para.0 - a.de.0) * f, a.de.1 + (para.1 - a.de.1) * f)
     }
 
+    pub fn tem_claude(&self) -> bool { !self.cfg.claude.is_empty() }
+    fn jogando(&self) -> bool { self.cfg.jogo && self.jogo_pid != 0 && self.fora_do_jogo < 8 }
+
+    /// Olha o que está na frente: um jogo que acabou de abrir ganha memória, e o app do Claude conta como avisos vistos.
+    fn olha_a_frente(&mut self) {
+        if !self.cfg.jogo && !self.tem_claude() { return }
+        self.frente.olha();
+        self.fora_do_jogo = if self.frente.jogo { 0 } else { self.fora_do_jogo.saturating_add(1) };
+        if self.cfg.jogo && self.frente.jogo && self.frente.pid() != self.jogo_pid {
+            self.jogo_pid = self.frente.pid();
+            // Com folga, mexer nos outros programas só os deixaria lentos à toa.
+            if self.tot.mem >= 60.0 { self.comeca_libera(true) }
+        }
+        if self.claude.olha(&self.frente.exe) { self.fila.retain(|a| !matches!(a.tipo, TipoAlerta::Claude(_))) }
+    }
+
+    /// Um recado do Claude Code.
+    fn recado(&mut self, hwnd: HWND, r: &str) {
+        if !self.tem_claude() { return }
+        let mut efeito = claude::Efeito::Nada;
+        self.muda_tamanho(|a| efeito = a.claude.chega(r));
+        if efeito == claude::Efeito::Nada { return }
+        // Qualquer novidade de uma sessão aposenta o aviso anterior dela.
+        let vale = |a: &Alerta, s: &claude::Sessoes| !matches!(a.tipo, TipoAlerta::Claude(n) if s.acha(n).is_none_or(|s| !s.novo));
+        self.fila.retain(|a| vale(a, &self.claude));
+        if let claude::Efeito::Avisa(n) = efeito {
+            self.fila.retain(|a| a.tipo != TipoAlerta::Claude(n));
+            self.frente.olha();
+            // Com o app dela na frente, basta o número na pílula: a pessoa já está vendo.
+            if let Some(s) = self.claude.acha(n).filter(|s| !s.na_frente(&self.frente.exe)) {
+                let titulo = match s.estado { claude::Estado::Espera => format!("{} espera você", s.nome), claude::Estado::Erro => format!("{} parou", s.nome), _ => format!("{} terminou", s.nome) };
+                let texto = if s.estado == claude::Estado::Fim && !s.titulo.is_empty() { &s.titulo } else { &s.texto };
+                self.fila.push(Alerta { titulo: claude::corta(&titulo, 40), texto: claude::corta(texto, 52), tipo: TipoAlerta::Claude(n) });
+            }
+        }
+        if self.vista == Vista::Alerta && !vale(&self.alerta, &self.claude) { self.vai(hwnd, Vista::Repouso) }
+        self.redesenha(hwnd);
+    }
+
+    fn procura_versao(&mut self) {
+        if !self.cfg.versoes || som::SO.is_some() || self.jogando() || Instant::now() < self.procura_em || !matches!(self.versao, Versao::Nada) { return }
+        self.procura_em = Instant::now() + Duration::from_secs(24 * 3600);
+        atualiza::procura(&self.saida, false);
+    }
+
     fn redesenha(&mut self, hwnd: HWND) { if !self.oculta { let _ = self.pinta(hwnd); } }
 
     fn pede_lista(&self) { if self.mostra(true, self.i_apps) || self.tem_wsl() { let _ = self.pede.send(Pedido::Lista(self.por())); } }
@@ -203,7 +267,7 @@ impl App {
             let _ = KillTimer(Some(hwnd), T_ABA);
             SetCoalescableTimer(Some(hwnd), T_LEITURA, if abre { 1000 } else { 2000 }, None, if abre { 50 } else { 200 });
             if matches!(v, Vista::Editor | Vista::Mostrar | Vista::Tema) { self.inicio = inicio::ligado(); SetTimer(Some(hwnd), T_FORA, 80, None); }
-            if v == Vista::Alerta { SetTimer(Some(hwnd), T_ALERTA, match self.alerta.tipo { TipoAlerta::Recurso => 6000, TipoAlerta::Mic => 1800, TipoAlerta::Abas | TipoAlerta::Liberou => 5000, _ => 12000 }, None); }
+            if v == Vista::Alerta { SetTimer(Some(hwnd), T_ALERTA, match self.alerta.tipo { TipoAlerta::Recurso => 6000, TipoAlerta::Mic => 1800, TipoAlerta::Abas | TipoAlerta::Liberou | TipoAlerta::Atualizada => 5000, TipoAlerta::Claude(_) => 8000, _ => 12000 }, None); }
         }
         if abre && !abria {
             // Alguém pode ter mexido no mudo pelo Windows ou pelo próprio microfone.
@@ -225,6 +289,8 @@ impl App {
 
     fn tique(&mut self, hwnd: HWND) {
         self.tique_foco();
+        self.olha_a_frente();
+        self.procura_versao();
         if self.vista == Vista::Repouso {
             if std::mem::take(&mut self.apara) {
                 // Já fechada há uns segundos: devolve ao Windows os caches de texto e desenho.
@@ -237,7 +303,7 @@ impl App {
             if cheia != self.oculta {
                 self.oculta = cheia;
                 unsafe {
-                    let _ = ShowWindow(hwnd, if cheia { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                    mostra_janela(hwnd, !cheia);
                     if !cheia { let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
                 }
                 self.ultima.clear();
@@ -249,7 +315,7 @@ impl App {
                 return;
             }
             // Avisos que venceram com a ilha aberta, ou durante um jogo, esperam até aqui.
-            if !self.fila.is_empty() { self.alerta = self.fila.remove(0); return self.vai(hwnd, Vista::Alerta) }
+            if !self.fila.is_empty() && !self.jogando() { self.alerta = self.fila.remove(0); return self.vai(hwnd, Vista::Alerta) }
         }
         let abre = self.vista.grande();
         self.tot.le();
@@ -276,6 +342,8 @@ impl App {
     fn vigia(&mut self) {
         let limite = self.cfg.limite as f32;
         for (i, v, precisa) in [(0, self.tot.cpu, 10), (1, self.tot.mem, 3)] {
+            // Um jogo usa o processador inteiro mesmo; memória cheia ainda vale o aviso.
+            if i == 0 && self.jogando() { continue }
             let g = &mut self.vigia[i];
             g.seguidas = if v.round() >= limite { g.seguidas + 1 } else { 0 };
             if v < limite - 6.0 { g.avisado = false }
@@ -327,6 +395,35 @@ impl App {
                     self.muda_tamanho(|a| a.refaz_som());
                 }
                 Evento::Liberou { apps, wsl } => { if let Some(l) = &mut self.libera { l.outros = Some((apps, wsl)) } self.fim_libera(hwnd) }
+                Evento::ClaudeMudou { liga, ok, texto } => {
+                    if ok || !liga {
+                        self.cfg.claude = if liga { std::env::current_exe().map_or(String::new(), |e| e.display().to_string()) } else { String::new() };
+                        self.cfg.salva();
+                        COM_CLAUDE.store(liga, Relaxed);
+                        if !liga { self.claude = Default::default(); if self.ultima_vista == Vista::Claude { self.ultima_vista = Vista::Aberta } }
+                    }
+                    self.avisa(hwnd, if texto.is_empty() { if liga { "Ligado nas sessões do Claude Code" } else { "Avisos do Claude Code desligados" }.into() } else { texto });
+                }
+                Evento::Versao { achou, pediu } => {
+                    self.versao = Versao::Nada;
+                    match achou {
+                        Some(Some(n)) => {
+                            if !pediu && self.cfg.avisada != n.versao {
+                                self.cfg.avisada = n.versao.clone();
+                                self.cfg.salva();
+                                self.fila.push(Alerta { titulo: format!("Versão {} disponível", n.versao), texto: String::new(), tipo: TipoAlerta::Versao });
+                            }
+                            self.versao = Versao::Nova(n);
+                        }
+                        Some(None) => if pediu { self.avisa(hwnd, "Esta já é a versão mais nova".into()) },
+                        None => if pediu { self.avisa(hwnd, "Não consegui falar com o GitHub".into()) } else { self.procura_em = Instant::now() + Duration::from_secs(3600) },
+                    }
+                }
+                Evento::Trocou(Ok(())) => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
+                Evento::Trocou(Err(m)) => {
+                    if let Versao::Baixando(n) = std::mem::replace(&mut self.versao, Versao::Nada) { self.versao = Versao::Nova(n) }
+                    if abre { self.avisa(hwnd, m.into()) } else { self.fila.push(Alerta { titulo: "A ilha não atualizou".into(), texto: m.into(), tipo: TipoAlerta::Versao }) }
+                }
                 Evento::Midia(m) => self.muda_tamanho(|a| a.midia = m),
                 Evento::Uso(u) => {
                     if u.mic.is_some() && self.uso.mic.is_none() { let _ = self.pede_som.send(som::Pedido::LeMic); }
@@ -393,9 +490,18 @@ impl App {
             Acao::MidiaVai | Acao::MidiaVolta | Acao::MidiaPula => if som::SO.is_none() {
                 let _ = self.pede_midia.send(match a { Acao::MidiaVai => midia::Pedido::Alterna, Acao::MidiaPula => midia::Pedido::Proxima, _ => midia::Pedido::Anterior });
             },
+            Acao::ClaudeVai(n) => { if !self.claude.abre(n) { self.avisa(hwnd, "Não achei a janela dessa sessão".into()) } return self.vai(hwnd, Vista::Repouso) }
+            Acao::Claude => { let liga = !self.tem_claude(); self.avisa(hwnd, if liga { "Ligando os avisos…" } else { "Desligando os avisos…" }.into()); claude::muda(&self.saida, liga) }
+            Acao::Jogo => { self.cfg.jogo = !self.cfg.jogo; self.cfg.salva() }
+            Acao::Versoes => { self.cfg.versoes = !self.cfg.versoes; self.cfg.salva() }
+            Acao::Procura => { self.versao = Versao::Procurando; atualiza::procura(&self.saida, true) }
+            Acao::Atualiza => {
+                if let Versao::Nova(n) = std::mem::replace(&mut self.versao, Versao::Nada) { atualiza::instala(&self.saida, n.clone()); self.versao = Versao::Baixando(n) }
+                if self.vista == Vista::Alerta { return self.vai(hwnd, Vista::Repouso) }
+            }
             Acao::AbasAuto => { self.cfg.abas_auto = !self.cfg.abas_auto; self.cfg.salva() }
             Acao::Libera => {
-                self.comeca_libera();
+                self.comeca_libera(false);
                 if self.vista == Vista::Alerta { return self.vai(hwnd, Vista::Repouso) }
             }
             Acao::AbasDescansa => { self.descansando = true; self.contou = Some(Instant::now()); self.abas.descansa(self.cfg.abas_min) }
@@ -525,11 +631,11 @@ impl App {
         self.abas.descansa(self.cfg.abas_min);
     }
 
-    fn comeca_libera(&mut self) {
+    fn comeca_libera(&mut self, para_jogo: bool) {
         if self.libera.is_some() { return }
         self.tot.le();
         let navegador = self.abas.conectado();
-        self.libera = Some(Libera { ini: Instant::now(), antes: self.tot.usado, abas: if navegador { None } else { Some(0) }, outros: None });
+        self.libera = Some(Libera { ini: Instant::now(), antes: self.tot.usado, abas: if navegador { None } else { Some(0) }, outros: None, para_jogo });
         self.auto_espera = false;
         if navegador { self.abas.descansa(ABAS_JA) }
         libera(&self.saida);
@@ -547,6 +653,8 @@ impl App {
         let partes: Vec<String> = [conta(abas, "aba", "abas"), conta(apps, "app parado", "apps parados"), wsl.then(|| "cache do WSL".into())].into_iter().flatten().collect();
         let titulo = if ganho >= 0.1 { format!("{} GB liberados", num(ganho, 1)) } else { "Não havia o que liberar".into() };
         let texto = if ganho >= 0.1 { partes.join(", ") } else { String::new() };
+        // No jogo a pessoa não pediu nada: conta quando ela sair, e só se valeu a pena.
+        if l.para_jogo { if ganho >= 0.1 { self.fila.push(Alerta { titulo: format!("{titulo} para o jogo"), texto, tipo: TipoAlerta::Liberou }) } return }
         if self.vista.grande() { self.avisa(hwnd, if texto.is_empty() { titulo } else { format!("{titulo}: {texto}") }); self.redesenha(hwnd) }
         else { self.mostra_ja(hwnd, Alerta { titulo, texto, tipo: TipoAlerta::Liberou }) }
     }
@@ -584,13 +692,13 @@ impl App {
     }
     /// Mostra a ilha mesmo que um jogo em tela cheia a tenha escondido.
     fn aparece(&mut self, hwnd: HWND) {
-        if std::mem::take(&mut self.oculta) { unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+        if std::mem::take(&mut self.oculta) { unsafe { mostra_janela(hwnd, true); let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
     }
     fn atalho(&mut self, hwnd: HWND, id: i32) {
         if id == atalhos::MIC { self.mic_avisa = true; let _ = self.pede_som.send(som::Pedido::AlternaMic); return }
         if id == atalhos::LIBERA {
             if self.libera.is_some() { return }
-            self.comeca_libera();
+            self.comeca_libera(false);
             if !self.vista.grande() { self.mostra_ja(hwnd, Alerta { titulo: "Liberando memória…".into(), texto: String::new(), tipo: TipoAlerta::Liberou }) }
             return self.redesenha(hwnd);
         }
@@ -826,6 +934,10 @@ impl App {
     }
 }
 
+/// A ilha de teste existe, mas nunca aparece.
+fn mostra_janela(hwnd: HWND, sim: bool) { if som::SO.is_none() { unsafe { let _ = ShowWindow(hwnd, if sim { SW_SHOWNOACTIVATE } else { SW_HIDE }); } } }
+thread_local!(static RECADOS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+
 fn na_tela(hwnd: HWND, lp: LPARAM) -> POINT {
     let mut p = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: (lp.0 >> 16 & 0xffff) as i16 as i32 };
     unsafe { let _ = ClientToScreen(hwnd, &mut p); }
@@ -851,6 +963,15 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             _ => {}
         }); }
         WM_EVENTO => { com(|a| a.eventos(hwnd)); }
+        // Chega no meio de qualquer coisa, então só guarda; a ilha lê na próxima mensagem.
+        WM_COPYDATA => {
+            let Some(r) = claude::recebe(lp) else { return LRESULT(0) };
+            RECADOS.with(|f| f.borrow_mut().push(r));
+            let _ = PostMessageW(Some(hwnd), WM_RECADO, WPARAM(0), LPARAM(0));
+            return LRESULT(1);
+        }
+        WM_RECADO => { let v = RECADOS.with(|f| f.take()); com(|a| for r in &v { a.recado(hwnd, r) }); }
+        WM_FOTO if som::SO.is_some() => { com(|a| a.des.fotografa()); }
         WM_MOUSEMOVE => { let p = na_tela(hwnd, lp); com(|a| { a.move_mouse(hwnd, lp); a.arrasta(hwnd, p) }); }
         WM_MOUSELEAVE => { com(|a| {
             if a.fixa { return }
@@ -915,12 +1036,15 @@ fn fim() -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if abas::eh_ponte(&args) { abas::ponte(); return Ok(()) }
+    if claude::eh_gancho(&args) { claude::gancho(&args); return Ok(()) }
+    if let Some(c) = atualiza::no_comeco(&args) { std::process::exit(c) }
     unsafe {
-        let _um = CreateMutexW(None, false, w!("Local\\PCIsland"))?;
+        let _um = CreateMutexW(None, false, &HSTRING::from(format!("Local\\{CLASSE}")))?;
         if GetLastError() == ERROR_ALREADY_EXISTS { return Ok(()) }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(None)?;
-        let wc = WNDCLASSW { lpfnWndProc: Some(janela), hInstance: inst.into(), lpszClassName: w!("PCIsland"), ..Default::default() };
+        let classe = HSTRING::from(CLASSE);
+        let wc = WNDCLASSW { lpfnWndProc: Some(janela), hInstance: inst.into(), lpszClassName: PCWSTR(classe.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, w!("PC Island"), WS_POPUP, 0, 0, LARG as i32, 1, None, None, Some(inst.into()), None)?;
 
@@ -940,15 +1064,19 @@ fn main() -> Result<()> {
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut anima).cast()), Default::default());
         let (pede, chega, saida) = inicia(hwnd);
         let abas = abas::Abas::default();
-        if som::SO.is_none() { abas::atualiza() }
+        if som::SO.is_none() { abas::atualiza(); atualiza::limpa() }
         abas::atende(abas.clone(), saida.clone());
         let pede_som = som::inicia(saida.clone());
         let (s1, s2) = (saida.clone(), saida.clone());
-        let pede_midia = midia::inicia(move |m| s1.manda(Evento::Midia(m)));
+        let pede_midia = midia::inicia(move |m| if som::SO.is_none() { s1.manda(Evento::Midia(m)) });
         // Nos testes, um uso de mentira: não dá para ligar o microfone de quem está no PC.
         if som::SO.is_some() { s2.manda(Evento::Uso(sensores::Uso { mic: Some("Google Chrome".into()), camera: Some("Google Chrome".into()) })) } else { sensores::vigia_uso(move |u| s2.manda(Evento::Uso(u))) }
         let cfg = Config::le(&itens);
         let tela = posicao::acha(&cfg.pos).no_tamanho(cfg.tamanho);
+        COM_CLAUDE.store(!cfg.claude.is_empty(), Relaxed);
+        // O programa mudou de pasta: os ganchos ainda chamam o lugar antigo.
+        if !cfg.claude.is_empty() && std::env::current_exe().is_ok_and(|e| !e.display().to_string().eq_ignore_ascii_case(&cfg.claude)) { claude::muda(&saida, true) }
+        let trocou = args.get(1).is_some_and(|a| a == "--troca");
         let pomo = foco::Pomodoro::novo(cfg.foco);
         let mut a = App {
             des: Desenho::novo(tela.esc)?, cfg, hist: vec![VecDeque::with_capacity(HIST); i_apps], itens, i_apps,
@@ -957,7 +1085,8 @@ fn main() -> Result<()> {
             tot: Totais::default(), gpus, vez: 0, ultima: String::new(), apara: false,
             rec: 1, linhas: Vec::new(), procs: 0, lendo: false, aviso: String::new(),
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
-            alerta: Default::default(), fila: Vec::new(), pomo, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
+            alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
+            claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,
             som: Default::default(), som_lendo: false, linhas_som: Vec::new(), rola: 0, escolhe: None, guia: Guia::default(), ultima_vista: Vista::Aberta, aba_sob: None, aba_ini: None, aba_livre: false, pede_som, abas,
@@ -968,7 +1097,7 @@ fn main() -> Result<()> {
         a.liga_atalhos(hwnd);
         a.pinta(hwnd)?;
         APP.set(Some(a));
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        mostra_janela(hwnd, true);
         SetTimer(Some(hwnd), T_LEITURA, 300, None);
         let mut lento = true;
 

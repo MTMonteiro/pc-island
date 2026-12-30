@@ -42,6 +42,11 @@ pub enum Evento {
     /// O microfone está mudo?
     Mic(bool),
     Midia(Option<crate::midia::Faixa>),
+    /// Os avisos do Claude Code foram ligados ou desligados, ou não deu.
+    ClaudeMudou { liga: bool, ok: bool, texto: String },
+    /// Resposta do GitHub: `None` se não deu para perguntar; dentro, a versão nova, se houver.
+    Versao { achou: Option<Option<crate::atualiza::Nova>>, pediu: bool },
+    Trocou(std::result::Result<(), &'static str>),
     Uso(crate::sensores::Uso),
 }
 
@@ -207,7 +212,17 @@ pub fn distro() -> Option<String> {
 fn wsl(args: &[&str]) -> std::io::Result<Child> {
     Command::new(WSL).args(args).creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
-fn agora() -> Option<f32> { mem_wsl(&Processos::default().le()) }
+/// Roda algo no WSL com uma entrada, e devolve o código de saída e o que foi escrito. Desiste depois de 20 segundos.
+pub fn wsl_com(args: &[&str], entrada: &[u8]) -> Option<(i32, Vec<u8>)> {
+    use std::io::{Read, Write};
+    let mut f = Command::new("wsl.exe").args(args).creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let (mut i, mut o, dados) = (f.stdin.take()?, f.stdout.take()?, entrada.to_vec());
+    std::thread::spawn(move || { let _ = i.write_all(&dados); });
+    let le = std::thread::spawn(move || { let mut v = Vec::new(); o.read_to_end(&mut v).map(|_| v).ok() });
+    if !espera(Duration::from_secs(20), || !matches!(f.try_wait(), Ok(None))) { let _ = f.kill(); return None }
+    Some((f.wait().ok()?.code()?, le.join().ok()??))
+}
+pub fn agora() -> Option<f32> { mem_wsl(&Processos::default().le()) }
 
 fn espera(ate: Duration, mut pronto: impl FnMut() -> bool) -> bool {
     let fim = Instant::now() + ate;

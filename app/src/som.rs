@@ -103,7 +103,7 @@ impl Mesa {
 
     unsafe fn ponta(&self, f: EDataFlow) -> Ponta {
         let nome = |d: &IMMDevice| d.OpenPropertyStore(STGM_READ).and_then(|p| p.GetValue(&PKEY_Device_FriendlyName)).map(|v| v.to_string()).unwrap_or_default();
-        let lista: Vec<_> = self.dispositivos(f).iter().filter_map(|d| Some(Dispositivo { id: id_de(d).ok()?, nome: nome(d) })).collect();
+        let lista: Vec<_> = self.dispositivos(f).iter().enumerate().filter_map(|(i, d)| Some(Dispositivo { id: id_de(d).ok()?, nome: if SO.is_some() { format!("Aparelho {}", i + 1) } else { nome(d) } })).collect(); // sem os nomes reais, as capturas dos testes podem ser publicadas
         let Ok(d) = self.padrao(f) else { return Ponta { lista, ..Default::default() } };
         let id = id_de(&d).unwrap_or_default();
         let vol = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).and_then(|v| Ok(Volume { pct: v.GetMasterVolumeLevelScalar()? * 100.0, mudo: v.GetMute()?.as_bool() })).unwrap_or_default();

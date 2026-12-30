@@ -6,7 +6,8 @@ use crate::foco::{Fase, Quando, CICLOS};
 use crate::posicao::{lado, presa, Lado, Presa};
 use crate::tema::*;
 use crate::trabalho::Por;
-use crate::{num, App, TipoAlerta, Vista, Wsl, HIST, TELAS, faixa};
+use crate::claude::Estado;
+use crate::{num, App, TipoAlerta, Versao, Vista, Wsl, HIST, TELAS, faixa};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -24,16 +25,17 @@ const MAR: f32 = 104.0; const CAB: f32 = 34.0; const LIN: f32 = 35.0; const WSL_
 /// Quanto a área de um controle passa das pontas da barra: a bolinha sobra para fora em 0% e em 100%.
 pub const FOLGA: f32 = 12.0;
 const USO: f32 = 40.0; const REDE: f32 = 34.0; const DESCANSO: f32 = 42.0; const MIDIA: f32 = 58.0;
+const FEITO: &str = "\u{E73E}"; const PERGUNTA: &str = "\u{E9CE}"; const ERRO: &str = "\u{E7BA}";
 const CAMERA: &str = "\u{E722}"; const TRABALHA: &str = "\u{E895}"; const VOLTA: &str = "\u{E892}"; const TOCA: &str = "\u{E768}"; const PARA: &str = "\u{E769}"; const PULA: &str = "\u{E893}";
 const PONTA: f32 = 74.0; const PASSO: f32 = 60.0;
-const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
+const CLAUDE: f32 = 52.0; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
 const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str = "\u{E720}"; const SEM_MIC: &str = "\u{F781}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -50,7 +52,7 @@ pub enum Em { Esq, Meio, Dir }
 
 pub struct Desenho {
     fab: ID2D1Factory, rt: ID2D1DCRenderTarget, dw: IDWriteFactory, fontes: [IDWriteTextFormat; 9],
-    dc: HDC, bmp: HBITMAP, cap: (i32, i32), pub esc: f32,
+    dc: HDC, bmp: HBITMAP, cap: (i32, i32), bits: *const u32, pub esc: f32,
 }
 
 pub fn ret(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F { D2D_RECT_F { left: l, top: t, right: r, bottom: b } }
@@ -78,8 +80,18 @@ impl Desenho {
             let icones = ou(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"));
             let (g, m) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
             let fontes = [f(n, 13.0, g)?, f(n, 15.0, m)?, f(n, 16.0, g)?, f(n, 30.0, m)?, f(t, 11.5, g)?, f(t, 12.5, g)?, f(t, 13.5, g)?, f(icones, 15.0, g)?, f(n, 44.0, m)?];
-            Ok(Desenho { fab, rt, dw, fontes, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), cap: (0, 0), esc })
+            Ok(Desenho { fab, rt, dw, fontes, dc: CreateCompatibleDC(None), bmp: HBITMAP::default(), cap: (0, 0), bits: std::ptr::null(), esc })
         }
+    }
+
+    /// Só nos testes: grava o último quadro, porque a ilha de teste não aparece na tela.
+    pub fn fotografa(&self) {
+        if self.bits.is_null() { return }
+        let (w, h) = self.cap;
+        let px = unsafe { std::slice::from_raw_parts(self.bits.cast::<u8>(), (w * h * 4) as usize) };
+        let mut v = [w.to_le_bytes(), h.to_le_bytes()].concat();
+        v.extend_from_slice(px);
+        let _ = std::fs::write(std::env::temp_dir().join("pc-island-quadro.bin"), v);
     }
 
     pub fn larg(&self, s: &str, f: F) -> f32 {
@@ -131,6 +143,7 @@ impl Desenho {
             SelectObject(self.dc, b.into());
             if !self.bmp.is_invalid() { let _ = DeleteObject(self.bmp.into()); }
             self.bmp = b;
+            self.bits = p as *const u32;
         }
         self.cap = (w, h);
         Ok(())
@@ -239,9 +252,10 @@ impl App {
             }
             Vista::Som => (LARG, self.alt_som()),
             Vista::Foco => (LARG, self.alt_foco()),
+            Vista::Claude => (LARG, ABAS + CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32),
             Vista::Guia => (LARG, 44.0 + 42.0 + PASSO * 3.0 + 50.0),
             Vista::Mostrar => (LARG, ABAS + 8.0 + 31.0 * (self.itens.len() + 1) as f32 + 8.0 + 48.0),
-            Vista::Editor => (LARG, ABAS + 39.0 * 8.0 + 48.0),
+            Vista::Editor => (LARG, ABAS + 39.0 * 12.0 + 48.0),
             Vista::Tema => (LARG, ABAS + 34.0 + 106.0 + 40.0 + 101.0 + 120.0 + 48.0),
         }
     }
@@ -281,6 +295,7 @@ impl App {
         }
         // "Liberar memória" leva uns 30 segundos: a pílula mostra que ainda está em andamento.
         if self.libera.is_some() { v.push(Celula { larg: 34.0, icones: vec![(TRABALHA, ESPUMA)], ..Default::default() }) }
+        if self.tem_claude() && self.claude.novas() > 0 { v.push(texto("Claude", self.claude.novas().to_string(), 0.0, 78.0)) }
         if self.pomo.andou() {
             let (resta, total) = (self.pomo_resta(), self.pomo.total(self.cfg.foco, self.cfg.pausa).as_secs_f32().max(1.0));
             v.push(texto(if self.pomo.fase == Fase::Foco { "Foco" } else { "Pausa" }, self.pomo_minutos().to_string(), resta * 100.0 / total, 74.0));
@@ -362,6 +377,7 @@ impl App {
                 Vista::Mostrar => self.d_mostrar(&mut q),
                 Vista::Tema => self.d_tema(&mut q),
                 Vista::Foco => self.d_foco(&mut q),
+                Vista::Claude => self.d_claude(&mut q),
                 Vista::Guia => self.d_guia(&mut q),
             }
             let mut z = solta(&mut q, dy);
@@ -434,7 +450,7 @@ impl App {
     fn d_alerta(&self, q: &mut Quadro, w: f32) {
         let a = q.d.larg(&self.alerta.titulo, F::N15);
         q.texto(&self.alerta.titulo, F::N15, ret(17.0, 1.0, 20.0 + a, 41.0), AREIA, Em::Esq);
-        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), _ => Acao::Aba(Vista::Foco) });
+        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
         let mut fim = w - 6.0;
         for (s, acao, forte) in self.alerta.botoes() {
             let l = q.d.larg(s, F::T13) + 28.0;
@@ -546,6 +562,31 @@ impl App {
         }
         let e = q.botao(LARG - 14.0, m, "Pronto", true, Some(Acao::LembFim));
         q.botao(e, m, "Apagar", false, Some(Acao::LembApaga));
+    }
+
+    fn d_claude(&self, q: &mut Quadro) {
+        let v = self.claude.ordem();
+        if v.is_empty() {
+            q.texto("Nenhuma sessão por enquanto", F::T13, ret(14.0, 6.0, LARG - 14.0, 28.0), AREIA, Em::Esq);
+            q.texto("Elas aparecem quando você manda uma mensagem no Claude Code", F::T12, ret(14.0, 26.0, LARG - 14.0, 46.0), NEVOA, Em::Esq);
+        }
+        for (i, s) in v.into_iter().enumerate() {
+            let y = i as f32 * CLAUDE;
+            let r = ret(0.0, y, LARG, y + CLAUDE);
+            if i > 0 { q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0) }
+            if q.sob(&r) { q.caixa(ret(0.0, y + 1.0, LARG, y + CLAUDE), REALCE, q.alfa) }
+            q.zona(r, Acao::ClaudeVai(s.n));
+            let (icone, cor) = match s.estado { Estado::Trabalha => (TRABALHA, NEVOA), Estado::Espera => (PERGUNTA, ESPUMA), Estado::Fim => (FEITO, if s.novo { ESPUMA } else { NEVOA }), Estado::Erro => (ERRO, ROSA) };
+            q.texto(icone, F::Icone, ret(10.0, y, 36.0, y + CLAUDE), cor, Em::Meio);
+            let min = s.desde.elapsed().as_secs() / 60;
+            let ha = if min == 0 { "agora".into() } else if min < 60 { format!("{min} min") } else { format!("{} h", min / 60) };
+            let w = q.d.larg(&ha, F::T12) + 2.0;
+            q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 6.0, LARG - 14.0, y + 28.0), NEVOA, Em::Dir);
+            let nome = if s.titulo.is_empty() { s.nome.clone() } else { format!("{}: {}", s.nome, s.titulo) };
+            q.texto(&nome, F::T13, ret(44.0, y + 6.0, LARG - 24.0 - w, y + 28.0), AREIA, Em::Esq);
+            let texto = match s.estado { Estado::Trabalha => "Trabalhando", Estado::Fim if s.texto.is_empty() => "Terminou", _ => &s.texto };
+            q.texto(texto, F::T12, ret(44.0, y + 25.0, LARG - 14.0, y + 45.0), NEVOA, Em::Esq);
+        }
     }
 
     fn d_uso(&self, q: &mut Quadro) {
@@ -990,7 +1031,8 @@ impl App {
 
     fn d_editor(&self, q: &mut Quadro) {
         let mut y = 0.0;
-        for (s, on, a) in [("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto)] {
+        for (s, on, a) in [("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
+            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisos do Claude Code", self.tem_claude(), Acao::Claude), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)] {
             let l = ret(0.0, y + 1.0, LARG, y + 39.0);
             if q.sob(&l) { q.caixa(l, REALCE, q.alfa) }
             q.texto(s, F::T13, ret(14.0, l.top, 340.0, l.bottom), AREIA, Em::Esq);
@@ -1017,6 +1059,13 @@ impl App {
         let fora = self.cfg.pos.is_some();
         let e = q.botao(LARG - 8.0, m, "Restaurar posição", false, fora.then_some(Acao::Volta));
         q.texto(if fora { "Ilha fora do lugar original" } else { "Arraste a ilha para mudar de lugar" }, F::T13, ret(14.0, y + 1.0, e, y + 39.0), AREIA, Em::Esq);
+        y += 39.0;
+        q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
+        let m = y + 20.0;
+        let (s, a) = match &self.versao { Versao::Nova(n) => (format!("Atualizar para {}", n.versao), Some(Acao::Atualiza)), Versao::Baixando(_) => ("Atualizando…".into(), None), Versao::Procurando => ("Procurando…".into(), None), _ => ("Procurar versão nova".into(), Some(Acao::Procura)) };
+        let e = q.botao(LARG - 8.0, m, &s, matches!(self.versao, Versao::Nova(_)), a);
+        // Avisos rápidos das opções acima também aparecem aqui, a única linha com espaço sobrando.
+        q.texto(&if self.aviso.is_empty() { format!("Versão {}", crate::atualiza::VERSAO) } else { self.aviso.clone() }, F::T13, ret(14.0, y + 1.0, e, y + 39.0), AREIA, Em::Esq);
         y += 39.0;
         q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
         let m = y + 24.0;

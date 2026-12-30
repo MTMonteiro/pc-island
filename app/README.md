@@ -33,6 +33,10 @@ dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
 | `src/midia.rs` | O que está tocando, pelos controles de mídia do Windows |
 | `src/sensores.rs` | Microfone e câmera em uso, internet e bateria |
 | `src/atalhos.rs` | Atalhos de teclado globais |
+| `src/claude.rs` | Avisos do Claude Code: o lado do gancho (`--claude`), a lista de sessões e a edição do `settings.json` |
+| `src/jogo.rs` | O programa que está na frente, e se é um jogo |
+| `src/atualiza.rs` | Versão nova: busca no GitHub, confere o SHA-256 e troca o executável |
+| `src/json.rs` | Leitor de JSON que guarda a posição de cada valor, para editar um arquivo sem reescrevê-lo |
 | `src/foco.rs` | Pomodoro e lembretes: só as contas de tempo |
 | `src/posicao.rs` | Lugar da ilha, arrasto e encaixe nas bordas (com testes: `cargo test`) |
 | `src/inicio.rs` | Iniciar com o Windows (chave Run do usuário) |
@@ -43,8 +47,15 @@ dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
 `abas_paradas_min` define depois de quantos minutos uma aba parada pode descansar (padrão: 60).
 `limite_alerta` no arquivo de preferências define a partir de quantos % a ilha avisa (padrão: 90).
 
+`modo_jogo=1` libera memória quando um jogo abre e segura os avisos enquanto ele está na frente.
+`procurar_versoes=0` desliga a consulta diária ao GitHub.
+
 Nos testes, compile com `PC_ISLAND_WSL_TESTE=<programa>` para trocar o `wsl.exe` por um programa inofensivo.
 `--fixa` impede a ilha de fechar quando o mouse sai.
+
+Com `PC_ISLAND_SOM_TESTE` a ilha nunca aparece na tela e convive com a de verdade; o `roteiro.ps1 -Classe PCIslandTeste`
+clica nela e captura cada tela. `PC_ISLAND_VERSAO_TESTE=0.0.9` finge uma versão velha, para testar a atualização, e
+`PC_ISLAND_CLAUDE_TESTE=<pasta>` troca as pastas do Claude Code por cópias.
 
 `PC_ISLAND_SOM_TESTE=<app>` faz a tela Som enxergar só um app e não mexer nos dispositivos. Use sempre que testar com
 cliques simulados, para não alterar o som de quem está usando o PC. `cargo test -- --ignored` roda os testes que mudam
@@ -55,6 +66,15 @@ o som por um instante e devolvem.
 A extensão pede acesso a todos os sites porque o volume é ajustado nos vídeos e áudios da própria página. Ela só
 conversa com a ilha, por um canal local. Nas páginas de chamada (lista em `content_scripts`) o Web Audio
 também é controlado; nos outros sites, som gerado sem `<audio>` ou `<video>` (alguns jogos) só pode ser silenciado.
+
+## Publicar uma versão
+
+1. Mude `version` no `Cargo.toml`.
+2. Compile sem o caminho da sua pasta pessoal dentro do executável, no PowerShell:
+
+       cargo build --release --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=$env:USERPROFILE\.cargo=cargo']"
+
+3. Crie a versão `vX.Y.Z` no GitHub com o arquivo `pc-island.exe`. As ilhas abertas avisam em até um dia.
 
 ## Acrescentar uma tela
 

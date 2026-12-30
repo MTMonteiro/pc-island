@@ -3,6 +3,8 @@
 Uma ilha para Windows, no estilo do notch do iPhone. Ela fica sempre visível na borda da tela, mostra como está o PC
 e abre quando você passa o mouse.
 
+<img src="imagens/som.png" width="366" alt="Tela de som da ilha, com o volume de cada aba do navegador">
+
 É escrita em Rust com as APIs nativas do Windows. Em repouso, usa cerca de 5 MB de memória e 0,3% de um núcleo do
 processador, medidos no PC em que foi desenvolvida.
 
@@ -23,11 +25,20 @@ processador, medidos no PC em que foi desenvolvida.
 
 **Foco**
 - Tem pomodoro, lembrete de pausa e avisos de rotina.
+- **Modo jogo:** quando um jogo abre, libera memória e segura os avisos até você sair dele.
+
+**Claude Code**
+- Avisa quando uma sessão termina, para com erro ou espera uma resposta sua. Um clique leva até ela.
+- Funciona com sessões do app do Claude, do terminal e do VS Code, no Windows e no WSL.
+
+<img src="imagens/claude.png" width="366" alt="Lista de sessões do Claude Code na ilha">
 
 **Do seu jeito**
 - Arraste a ilha para qualquer borda. Nas laterais, ela fica na vertical.
 - Escolha o que aparece, a transparência, o tamanho, os cantos, um dos 8 temas e a cor de destaque.
 - Por padrão, ela não aparece quando você compartilha ou captura a tela.
+
+<img src="imagens/aparencia.png" width="366" alt="Tela de aparência, com os temas e as cores">
 
 ## Instalar
 
@@ -43,6 +54,8 @@ Para abrir junto com o PC, clique na engrenagem e ligue **Iniciar com o Windows*
 
 Precisa do Windows de 64 bits. Até agora, só foi testado no Windows 11.
 
+Quando sai uma versão nova, a ilha avisa e se atualiza com um clique.
+
 ## Volume por aba
 
 O volume de cada aba e o descanso de abas dependem de uma extensão para Chrome, Edge ou Brave. Ela já vem dentro do
@@ -56,6 +69,14 @@ Depois, recarregue as abas que já estavam abertas. Até agora, a extensão só 
 
 A extensão pede acesso a todos os sites porque ajusta o volume dentro de cada página. Ela só conversa com a ilha, no
 próprio PC, e não envia nada para a internet.
+
+## Avisos do Claude Code
+
+Clique na engrenagem e marque **Avisos do Claude Code**. A ilha acrescenta ganchos ao `settings.json` do Claude Code, no
+Windows e no WSL, sem mexer no que já está lá, e guarda uma cópia do arquivo anterior em `settings.json.antes-da-ilha`.
+Desmarcar tira os ganchos. Para incluir o WSL, ele precisa estar ligado na hora de marcar.
+
+Sessões que já estavam abertas costumam pegar a mudança sozinhas; se alguma não avisar, abra de novo.
 
 ## Atalhos
 
@@ -80,6 +101,11 @@ cargo build --release
 
 O programa fica em `target\release\pc-island.exe`.
 
+## Privacidade
+
+Nada do que a ilha vê sai do seu PC. A única conexão é com o GitHub, uma vez por dia, para saber se há versão nova, e dá
+para desligar. Os detalhes estão em [PRIVACIDADE.md](PRIVACIDADE.md).
+
 ## Para desenvolver
 
 O [README do app](app/README.md) explica o que cada arquivo faz, como testar e como criar uma tela ou um tema.
@@ -88,6 +114,7 @@ O [README do app](app/README.md) explica o que cada arquivo faz, como testar e c
 |---|---|
 | `app/` | O programa e a extensão do navegador |
 | `bench/` | Comparativo entre Rust e [Blood](https://blood-lang.org/), feito antes de escolher a linguagem |
+| `imagens/` | Capturas usadas neste README |
 | `prototipo/` | Primeiro desenho da ilha, em HTML |
 
 ## Licença
