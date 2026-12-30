@@ -35,10 +35,10 @@ fn dias(a: i64, m: i64, d: i64) -> i64 {
 
 pub fn hoje() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
 /// Quantos segundos somar para ter a hora local.
-fn fuso() -> i64 { let t: SYSTEMTIME = unsafe { GetLocalTime() }; let l = dias(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 86400 + t.wHour as i64 * 3600 + t.wMinute as i64 * 60 + t.wSecond as i64; ((l - hoje()) as f64 / 900.0).round() as i64 * 900 }
+pub(crate) fn fuso() -> i64 { let t: SYSTEMTIME = unsafe { GetLocalTime() }; let l = dias(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 86400 + t.wHour as i64 * 3600 + t.wMinute as i64 * 60 + t.wSecond as i64; ((l - hoje()) as f64 / 900.0).round() as i64 * 900 }
 
 /// "às 13:40", "amanhã às 4:00" ou "ter às 4:00".
-fn quando(t: i64, agora: i64, fuso: i64) -> String {
+pub(crate) fn quando(t: i64, agora: i64, fuso: i64) -> String {
     let (l, a) = (t + fuso, agora + fuso);
     let hora = format!("às {}:{:02}", l.rem_euclid(86400) / 3600, l.rem_euclid(3600) / 60);
     match l.div_euclid(86400) - a.div_euclid(86400) { 0 => hora, 1 => format!("amanhã {hora}"), _ => format!("{} {hora}", ["qui", "sex", "sáb", "dom", "seg", "ter", "qua"][l.div_euclid(86400).rem_euclid(7) as usize]) }
