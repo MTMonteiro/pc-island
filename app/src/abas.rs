@@ -25,6 +25,11 @@ const MANIFESTO: &str = include_str!("../extensao/manifest.json");
 const FUNDO: &str = include_str!("../extensao/fundo.js");
 const PAGINA: &str = include_str!("../extensao/pagina.js");
 
+/// Compara versões como "1.5" e "1.5.1", número a número.
+fn mais_velha(a: &str, b: &str) -> bool {
+    let n = |v: &str| { let mut r = [0u32; 4]; for (r, p) in r.iter_mut().zip(v.split('.')) { *r = p.parse().unwrap_or(0) } r };
+    n(a) < n(b)
+}
 fn versao_nova() -> &'static str { MANIFESTO.split("\"version\": \"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("") }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -49,7 +54,8 @@ pub struct Abas { l: Arc<Mutex<Vec<Ligacao>>> }
 impl Abas {
     pub fn conectado(&self) -> bool { !self.l.lock().unwrap().is_empty() }
     /// O navegador ainda usa arquivos antigos da extensão? Quem recarrega é o usuário, para não cair no meio de uma chamada.
-    pub fn antiga(&self) -> bool { self.l.lock().unwrap().iter().any(|l| l.versao != versao_nova()) }
+    /// A da loja se atualiza sozinha e pode estar à frente da que vem na ilha: isso não é problema.
+    pub fn antiga(&self) -> bool { self.l.lock().unwrap().iter().any(|l| mais_velha(&l.versao, versao_nova())) }
     pub fn tem(&self, marca: &str) -> bool { self.l.lock().unwrap().iter().any(|l| l.navegador == marca) }
     /// Abas por navegador, com o nome que a extensão informou. Quem tem a extensão da loja e a instalada à mão ao mesmo
     /// tempo manda cada aba duas vezes: vale a primeira. O número da aba não se repete entre perfis do mesmo navegador.
@@ -401,6 +407,11 @@ mod testes {
         let c = ["d1", "d2", "d3"].map(par);
         for (i, t) in ["Google Chrome\t1.5\n7\t100\t0\t1\tA\n8\t100\t0\t1\tB", "Google Chrome\t1.5\n7\t100\t0\t1\tA\n9\t100\t0\t1\tC", "Brave\t1.5\n7\t100\t0\t1\tD"].iter().enumerate() { abas.recebe(i as u32 + 1, &c[i].0, separa(t, i as u32 + 1).unwrap()); }
         assert_eq!(abas.todas().iter().map(|(_, v)| v.iter().map(|a| a.id).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![7, 8], vec![9], vec![7]]);
+    }
+    #[test]
+    fn so_versao_menor_e_antiga() {
+        for (a, b) in [("1.4", "1.5"), ("1.5", "1.5.1"), ("1.9", "1.10"), ("", "1.5"), ("lixo", "1.5")] { assert!(mais_velha(a, b) && !mais_velha(b, a), "{a} {b}") }
+        assert!(!mais_velha("1.5", "1.5") && !mais_velha("1.5.0", "1.5"));
     }
     #[test]
     fn so_a_extensao_nova_descansa_abas() {

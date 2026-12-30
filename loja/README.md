@@ -15,7 +15,7 @@ Rode `python3 loja/monta.py` para gerar o pacote `loja/pc-island-extensao-<versÃ
 
 ## Textos
 
-**Nome:** PC Island: volume por aba
+**Nome:** PC Island
 
 **Resumo:** Mostra as abas com som na PC Island e ajusta o volume de cada uma. NÃ£o envia nada para a internet.
 
