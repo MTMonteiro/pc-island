@@ -29,14 +29,14 @@ const USO: f32 = 40.0; const REDE: f32 = 34.0; const DESCANSO: f32 = 42.0; const
 const FEITO: &str = "\u{E73E}"; const PERGUNTA: &str = "\u{E9CE}"; const ERRO: &str = "\u{E7BA}";
 const CAMERA: &str = "\u{E722}"; const TRABALHA: &str = "\u{E895}"; const VOLTA: &str = "\u{E892}"; const TOCA: &str = "\u{E768}"; const PARA: &str = "\u{E769}"; const PULA: &str = "\u{E893}";
 const PONTA: f32 = 74.0; const PASSO: f32 = 60.0;
-const CLAUDE: f32 = 52.0; const LIM_CAB: f32 = 30.0; const LIM: f32 = 27.0; const LIM_FIM: f32 = 9.0; pub const SERV_MAX: usize = 7; const PORTA: f32 = 66.0; const BUSCA: f32 = 46.0; const LUPA: &str = "\u{E721}"; const XIS: &str = "\u{E711}"; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
+const CLAUDE: f32 = 52.0; const LIM_CAB: f32 = 30.0; const LIM: f32 = 27.0; const LIM_FIM: f32 = 9.0; pub const SERV_MAX: usize = 7; pub const PICOS_MAX: usize = 4; const PORTA: f32 = 66.0; const BUSCA: f32 = 46.0; const LUPA: &str = "\u{E721}"; const XIS: &str = "\u{E711}"; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
 const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str = "\u{E720}"; const SEM_MIC: &str = "\u{F781}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    ClaudeVai(u32), Claude, Limites, LimAvisa, Acordado, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, VerPicos, Picos, Limites, LimAvisa, Acordado, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -257,7 +257,7 @@ impl App {
             Vista::Claude => (LARG, ABAS + self.alt_limites() + if self.tem_claude() { CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32 } else { 0.0 }),
             Vista::Guia => (LARG, 44.0 + 42.0 + PASSO * 3.0 + 50.0),
             Vista::Mostrar => (LARG, ABAS + 8.0 + 31.0 * (self.itens.len() + 1) as f32 + 8.0 + 48.0),
-            Vista::Editor => (LARG, ABAS + 39.0 * 11.0 + 48.0),
+            Vista::Editor => (LARG, ABAS + 39.0 * 12.0 + 48.0),
             Vista::Programar => (LARG, ABAS + 39.0 * 5.0 + 48.0),
             Vista::Tema => (LARG, ABAS + 34.0 + 106.0 + 40.0 + 101.0 + 120.0 + 48.0),
         }
@@ -931,9 +931,32 @@ impl App {
         q.zona(r, Acao::Rec(i));
     }
 
+    /// No lugar dos apps: o que pesou nos últimos dias, do mais novo para o mais velho.
+    fn d_picos(&self, q: &mut Quadro, y: f32) {
+        let v = self.picos.lista();
+        let s = if v.len() > PICOS_MAX { format!("O que pesou, {} a {} de {}", self.rola_picos + 1, self.rola_picos + PICOS_MAX, v.len()) } else { "O que pesou nos últimos 7 dias".into() };
+        q.botao(LARG - 8.0, y + 18.0, "Ver apps", false, Some(Acao::VerPicos));
+        q.texto(&s, F::T12, ret(14.0, y + 7.0, LARG - 100.0, y + 29.0), NEVOA, Em::Esq);
+        let y = y + CAB;
+        if v.is_empty() {
+            q.texto("Nenhum pico até agora", F::T13, ret(14.0, y + 6.0, LARG - 14.0, y + 28.0), AREIA, Em::Esq);
+            return q.texto("Processador ou memória no limite por mais de 20 segundos aparecem aqui", F::T12, ret(14.0, y + 26.0, LARG - 14.0, y + 46.0), NEVOA, Em::Esq);
+        }
+        let alt = LIN * 5.0 / PICOS_MAX as f32;
+        for (i, p) in v.iter().skip(self.rola_picos).take(PICOS_MAX).enumerate() {
+            let t = y + i as f32 * alt;
+            q.caixa(ret(0.0, t, LARG, t + 1.0), LINHA, 1.0);
+            q.texto(&p.hora(), F::T12, ret(14.0, t + 3.0, 106.0, t + 24.0), NEVOA, Em::Esq);
+            q.texto(&p.titulo(), F::T13, ret(108.0, t + 3.0, LARG - 14.0, t + 24.0), AREIA, Em::Esq);
+            q.texto(&p.detalhe(), F::T12, ret(108.0, t + 21.0, LARG - 14.0, t + 41.0), NEVOA, Em::Esq);
+        }
+    }
+
     fn d_apps(&self, q: &mut Quadro, y: f32) {
+        if self.ver_picos { return self.d_picos(q, y) }
         let titulo = if self.conf.is_some() { "O que não foi salvo nesse app se perde".into() } else if self.aviso.is_empty() { format!("Usando mais {}", match self.rec { 0 => "CPU".into(), 1 => "memória".into(), i => format!("a {}", self.itens[i].nome) }) } else { self.aviso.clone() };
-        q.texto(&titulo, F::T12, ret(14.0, y + 7.0, LARG - 14.0, y + 29.0), NEVOA, Em::Esq);
+        let fim = if self.cfg.picos && self.conf.is_none() { q.botao(LARG - 8.0, y + 18.0, "Ver picos", false, Some(Acao::VerPicos)) } else { LARG - 14.0 };
+        q.texto(&titulo, F::T12, ret(14.0, y + 7.0, fim, y + 29.0), NEVOA, Em::Esq);
         if self.linhas.is_empty() {
             let s = if self.lendo { "Lendo os processos…" } else { "Nenhum app usando este recurso agora." };
             return q.texto(s, F::T13, ret(14.0, y + CAB, LARG - 14.0, y + CAB + LIN), NEVOA, Em::Esq);
@@ -1176,7 +1199,7 @@ impl App {
 
     fn d_editor(&self, q: &mut Quadro) {
         let mut y = self.opcoes(q, 0.0, &[("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
-            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)]);
+            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Lembrar o que deixou o PC lento", self.cfg.picos, Acao::Picos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)]);
         for (id, nome, a) in [(ABRIR, "Abrir e fechar a ilha", self.cfg.abrir), (MIC, "Silenciar o microfone", self.cfg.mic), (LIBERA, "Liberar memória", self.cfg.libera)] {
             let m = y + 20.0;
             let s = if self.grava == Some(id) { "Aperte as teclas…".into() } else { a.map_or("Nenhum".into(), |a| a.nome()) };

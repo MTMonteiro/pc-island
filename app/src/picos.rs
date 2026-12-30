@@ -1,6 +1,5 @@
 //! O que travou o PC: lembra os picos de processador e de memória, e quem os causou, para olhar depois. As contas são só
 //! tempo e números, sem interface nem arquivo; quem chama informa a hora, o que deixa tudo testável.
-#![allow(dead_code)] // A tela que mostra os picos ainda não está ligada.
 use crate::limites::{fuso, hoje, quando};
 use std::path::{Path, PathBuf};
 
@@ -102,6 +101,8 @@ impl Picos {
             // Respiros demais: são soluços, e não um pico. Recomeça a contar.
             if g.altos * 3 < g.total * 2 { *g = Vigia::novo(v, agora); return }
             g.aberto = true;
+            // Guarda já, e de novo no fim: se o PC travar de vez, é este que a pessoa vai querer ver.
+            self.grava = true;
             let p = Pico { inicio: g.inicio, segundos: 0, tipo, maximo: v, quem: g.quem(i) };
             let onde = self.lista.iter().position(|x| x.inicio <= p.inicio).unwrap_or(self.lista.len());
             self.lista.insert(onde, p);
@@ -148,7 +149,7 @@ impl Picos {
         }
     }
 
-    /// O texto do arquivo, uma vez a cada pico que termina.
+    /// O texto do arquivo, quando um pico se confirma e quando termina.
     pub fn a_gravar(&mut self) -> Option<String> { std::mem::take(&mut self.grava).then(|| self.lista.iter().map(linha).collect()) }
 
     fn do_texto(t: &str, agora: i64) -> Self {
@@ -292,9 +293,9 @@ mod testes {
         assert_eq!((c.amostras.len(), c.soltas), (2, 1), "mediu, não deu em nada, e devolveu a memória");
         c.roda(22, 85.0, 50.0, &[]);
         assert_eq!(c.resumo(), [(150, 20, Tipo::Cpu, 85.0)]);
-        assert!(c.p.a_gravar().is_none(), "ainda está acontecendo");
+        assert!(c.p.a_gravar().is_some() && c.p.a_gravar().is_none(), "confirmou: guarda antes que o PC trave");
         c.roda(10, 5.0, 50.0, &[]);
-        assert!(c.p.a_gravar().is_some() && c.p.a_gravar().is_none(), "grava uma vez só");
+        assert!(c.p.a_gravar().is_some() && c.p.a_gravar().is_none(), "e outra vez no fim, com a duração certa");
         assert_eq!(c.resumo(), [(150, 20, Tipo::Cpu, 85.0)], "o fim é a última leitura alta");
     }
 
@@ -340,6 +341,7 @@ mod testes {
         let mut c = Pc::novo();
         c.roda(22, 90.0, 0.0, &[]).roda(60, 75.0, 0.0, &[]);
         assert_eq!(c.resumo(), [(0, 80, Tipo::Cpu, 90.0)]);
+        c.p.a_gravar();
         c.roda(4, 74.9, 0.0, &[]);
         assert!(c.p.a_gravar().is_none(), "falta uma leitura");
         c.roda(2, 74.9, 0.0, &[]).roda(60, 80.0, 0.0, &[]);

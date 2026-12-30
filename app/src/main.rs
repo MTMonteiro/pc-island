@@ -153,7 +153,7 @@ pub struct App {
     /// encerrado; e se os que não são da pessoa também aparecem.
     servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize, busca: String,
     /// Limites do Claude, e quando foram pedidos.
-    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>, entrando: Option<String>, vigia_lim: limites::Vigia, acordado: acordado::Acordado,
+    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>, entrando: Option<String>, vigia_lim: limites::Vigia, picos: picos::Picos, ver_picos: bool, rola_picos: usize, acordado: acordado::Acordado,
     claude: claude::Sessoes, versao: Versao, procura_em: Instant,
     /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
     frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
@@ -226,6 +226,18 @@ impl App {
         COM_CLAUDE.store(tem, Relaxed);
         if !tem && self.ultima_vista == Vista::Claude { self.ultima_vista = Vista::Aberta }
     }
+    /// Lembra os picos de processador e memória, e pede para medir os programas enquanto um acontece.
+    fn olha_os_picos(&mut self) {
+        if !self.cfg.picos { return }
+        match self.picos.tique(self.tot.cpu, self.tot.mem, limites::hoje()) {
+            picos::Passo::Amostra => { let _ = self.pede.send(Pedido::Picos); }
+            picos::Passo::Solta => { let _ = self.pede.send(Pedido::SoltaPicos); }
+            picos::Passo::Nada => {}
+        }
+        self.grava_picos();
+    }
+    fn grava_picos(&mut self) { if let Some(t) = self.picos.a_gravar() { let _ = self.pede.send(Pedido::GravaPicos(t)); } }
+
     /// Avisa do limite que encheu ou renovou. Também sem leitura nova: é a hora que passa que renova.
     fn vigia_limites(&mut self) {
         if !self.cfg.limites || !self.cfg.limite_avisa { return }
@@ -399,7 +411,7 @@ impl App {
             if cheia {
                 // Num jogo, nada é redesenhado; só a memória continua vigiada, de tempos em tempos.
                 self.vez = self.vez.wrapping_add(1);
-                if self.libera.is_some() || self.vez % 5 == 0 { self.tot.le(); self.abas_sozinhas(); self.fim_libera(hwnd) }
+                if self.libera.is_some() || self.vez % 5 == 0 { self.tot.le(); self.olha_os_picos(); self.abas_sozinhas(); self.fim_libera(hwnd) }
                 return;
             }
             // Avisos que venceram com a ilha aberta, ou durante um jogo, esperam até aqui.
@@ -418,6 +430,7 @@ impl App {
         self.abas_sozinhas();
         self.fim_libera(hwnd);
         self.vigia();
+        self.olha_os_picos();
         // Em repouso, só redesenha se algum número mudou.
         if self.tem("rede", abre) { self.taxa = self.rede.le() }
         if self.bateria.is_some() && (abre || self.vez % 15 == 0) { self.bateria = sensores::bateria() }
@@ -515,7 +528,7 @@ impl App {
                     if let Versao::Baixando(n) = std::mem::replace(&mut self.versao, Versao::Nada) { self.versao = Versao::Nova(n) }
                     if abre { self.avisa(hwnd, m.into()) } else { self.fila.push(Alerta { titulo: "A ilha não atualizou".into(), texto: m.into(), tipo: TipoAlerta::Versao }) }
                 }
-                Evento::Picos(_) => {}
+                Evento::Picos(v) => self.picos.amostra(&v, limites::hoje()),
                 Evento::Midia(m) => self.muda_tamanho(|a| a.midia = m),
                 Evento::Uso(u) => {
                     if u.mic.is_some() && self.uso.mic.is_none() { let _ = self.pede_som.send(som::Pedido::LeMic); }
@@ -616,6 +629,12 @@ impl App {
             Acao::ServBusca => self.pede_teclado(hwnd),
             Acao::ServLimpa => self.muda_tamanho(|a| { a.fim_busca(); a.rola_serv = 0 }),
             Acao::ServTodos => self.muda_tamanho(|a| { a.serv_todos = !a.serv_todos; a.rola_serv = 0 }),
+            Acao::VerPicos => { self.ver_picos = !self.ver_picos; self.rola_picos = 0; self.conf = None }
+            Acao::Picos => {
+                self.cfg.picos = !self.cfg.picos;
+                self.cfg.salva();
+                if !self.cfg.picos { self.picos.encerra(); self.grava_picos(); let _ = self.pede.send(Pedido::SoltaPicos); self.ver_picos = false }
+            }
             Acao::Jogo => { self.cfg.jogo = !self.cfg.jogo; self.cfg.salva() }
             Acao::Versoes => { self.cfg.versoes = !self.cfg.versoes; self.cfg.salva() }
             Acao::Procura => { self.versao = Versao::Procurando; atualiza::procura(&self.saida, true) }
@@ -996,6 +1015,11 @@ impl App {
     /// Roda do mouse: rola a lista quando ela não cabe; senão, muda o volume do controle sob o cursor.
     fn roda(&mut self, hwnd: HWND, passos: f32) {
         if let Some(Acao::Passo(c, _)) = self.zona().map(|z| self.zonas[z].1) { self.passo_de(c, passos.signum() as i32); return self.redesenha(hwnd) }
+        if self.vista == Vista::Aberta && self.ver_picos {
+            let fim = self.picos.lista().len().saturating_sub(desenho::PICOS_MAX) as f32;
+            self.rola_picos = (self.rola_picos as f32 - passos.signum() * passos.abs().ceil()).clamp(0.0, fim) as usize;
+            return self.redesenha(hwnd);
+        }
         if self.vista == Vista::Servicos {
             let fim = self.servicos_a_vista().len().saturating_sub(desenho::SERV_MAX) as f32;
             self.rola_serv = (self.rola_serv as f32 - passos.signum() * passos.abs().ceil()).clamp(0.0, fim) as usize;
@@ -1171,7 +1195,8 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 
 /// Solta os objetos de desenho aqui: depois do `main`, as bibliotecas do Windows já estão sendo descarregadas.
 fn fim() -> Result<()> {
-    drop(APP.take());
+    // Um pico em andamento também fica guardado.
+    if let Some(mut a) = APP.take() { a.picos.encerra(); if let Some(t) = a.picos.a_gravar() { picos::grava(&t) } }
     Ok(())
 }
 
@@ -1231,7 +1256,7 @@ fn main() -> Result<()> {
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
             alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
             servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0, busca: String::new(),
-            limites: Vec::new(), lim_em: None, lim_pergunta: None, entrando: None, vigia_lim: Default::default(), acordado: Default::default(),
+            limites: Vec::new(), lim_em: None, lim_pergunta: None, entrando: None, vigia_lim: Default::default(), picos: picos::Picos::le(), ver_picos: false, rola_picos: 0, acordado: Default::default(),
             claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,

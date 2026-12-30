@@ -28,9 +28,9 @@ impl Linha {
 pub enum Pedido {
     Lista(Por), Alerta(Por), Wsl, Solta,
     /// Mede os programas durante um pico, esquece a medida anterior quando ele acaba, e guarda a lista no disco.
-    #[allow(dead_code)] Picos,
-    #[allow(dead_code)] SoltaPicos,
-    #[allow(dead_code)] GravaPicos(String),
+    Picos,
+    SoltaPicos,
+    GravaPicos(String),
 }
 
 pub enum Evento {
@@ -38,7 +38,7 @@ pub enum Evento {
     Alerta { por: Por, linha: Option<Linha> },
     Wsl(Option<f32>),
     /// Os programas mais pesados desde a medida anterior: nome, % do PC inteiro e GB.
-    #[allow(dead_code)] Picos(Vec<(String, f32, f32)>),
+    Picos(Vec<(String, f32, f32)>),
     /// Fim de uma ação no WSL: estado final e o que dizer.
     WslFim(Option<f32>, String),
     Aviso(String),
