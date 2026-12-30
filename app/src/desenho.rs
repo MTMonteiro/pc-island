@@ -36,7 +36,7 @@ const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str 
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    ClaudeVai(u32), Claude, Limites, Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, Limites, LimPilula(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -280,6 +280,10 @@ impl App {
                     let gb = match self.wsl { Wsl::Ligado(g) => format!("{} GB", num(g, 1)), Wsl::Parado => "off".into(), _ => "…".into() };
                     v.push(texto("WSL", gb, self.wsl_gb().unwrap_or(0.0) * 100.0 / self.tot.cheio.max(1.0), 86.0));
                 }
+                "limites" => if self.cfg.limites { for (n, c) in self.limites.iter().enumerate() { if let Some(p) = crate::limites::principal(c) {
+                    let nome = crate::limites::rotulo(n);
+                    v.push(Celula { cheio: p >= self.cfg.limite as f32, ..texto(&nome, format!("{p:.0}"), p, if n == 0 { 78.0 } else { 90.0 }) })
+                } } },
                 "rede" => v.push(texto("Net", taxa(self.taxa.0), 0.0, 92.0)),
                 "bateria" => if let Some(b) = self.bateria { v.push(Celula { cheio: b.pct <= 15 && !b.carregando, ..texto("Bat", format!("{}%", b.pct), b.pct as f32, 72.0) }) },
                 "uso" => {
@@ -297,7 +301,7 @@ impl App {
         }
         // "Liberar memória" leva uns 30 segundos: a pílula mostra que ainda está em andamento.
         if self.libera.is_some() { v.push(Celula { larg: 34.0, icones: vec![(TRABALHA, ESPUMA)], ..Default::default() }) }
-        if self.tem_claude() && self.claude.novas() > 0 { v.push(texto("Claude", self.claude.novas().to_string(), 0.0, 78.0)) }
+        if self.tem_claude() && self.claude.novas() > 0 { v.push(texto("Avisos", self.claude.novas().to_string(), 0.0, 78.0)) }
         if self.pomo.andou() {
             let (resta, total) = (self.pomo_resta(), self.pomo.total(self.cfg.foco, self.cfg.pausa).as_secs_f32().max(1.0));
             v.push(texto(if self.pomo.fase == Fase::Foco { "Foco" } else { "Pausa" }, self.pomo_minutos().to_string(), resta * 100.0 / total, 74.0));
@@ -628,7 +632,7 @@ impl App {
     }
 
     fn alt_limites(&self) -> f32 {
-        if !self.cfg.limites { 0.0 } else if self.limites.is_empty() { CLAUDE } else { self.limites.iter().map(|c| LIM_CAB + c.limites.len() as f32 * LIM + LIM_FIM).sum() }
+        if !self.cfg.limites { 0.0 } else if self.limites.is_empty() { CLAUDE } else { self.limites.iter().map(|c| LIM_CAB + c.limites.len().max(1) as f32 * LIM + LIM_FIM).sum() }
     }
 
     fn d_limites(&self, q: &mut Quadro) {
@@ -642,11 +646,12 @@ impl App {
         for (n, c) in self.limites.iter().enumerate() {
             if n > 0 { q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0) }
             let s = (crate::limites::hoje() - c.lido).max(0) as u64;
-            let ha = if s < 60 { "lido agora".into() } else { format!("lido há {}", tempo(s)) };
+            let ha = if c.limites.is_empty() { String::new() } else if s < 60 { "lido agora".into() } else { format!("lido há {}", tempo(s)) };
             let w = q.d.larg(&ha, F::T12) + 2.0;
             q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 7.0, LARG - 14.0, y + 29.0), NEVOA, Em::Dir);
-            q.texto(&format!("Limites de {}", c.nome), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
+            q.texto(&format!("{}: {}", crate::limites::rotulo(n), c.nome), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
             y += LIM_CAB;
+            if c.limites.is_empty() { q.texto(&format!("Entre nesta conta no Claude Code do {} para ver os limites", c.onde), F::T12, ret(14.0, y - 2.0, LARG - 14.0, y + LIM - 2.0), AREIA, Em::Esq); y += LIM }
             for l in &c.limites {
                 let (pct, volta) = l.agora();
                 let m = y + LIM / 2.0;
@@ -1120,6 +1125,13 @@ impl App {
             q.texto(&it.nome, F::T13, ret(14.0, y, 260.0, y + 31.0), AREIA, Em::Esq);
             for (aberta, c) in [(false, COL[0]), (true, COL[1])] {
                 if !aberta && i == self.i_apps { continue }
+                // Aberta, os limites têm a própria chave em Geral e ficam na aba Claude.
+                if it.chave == "limites" {
+                    if aberta { continue }
+                    q.marca(ret(c - 8.0, y + 7.5, c + 8.0, y + 23.5), self.mostra(false, i) && self.cfg.limites, false);
+                    q.zona(ret(c - 46.0, y, c + 46.0, y + 31.0), Acao::LimPilula(i));
+                    continue;
+                }
                 let (on, trava) = (self.mostra(aberta, i), self.ultimo(aberta, i));
                 let r = ret(c - 8.0, y + 7.5, c + 8.0, y + 23.5);
                 q.marca(r, on, trava);

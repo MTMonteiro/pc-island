@@ -89,10 +89,20 @@ Sessões que já estavam abertas costumam pegar a mudança sozinhas; se alguma n
 
 ## Limites de uso do Claude
 
-Clique na engrenagem e marque **Limites de uso do Claude**. A ilha lê os números que o Claude Code do terminal guarda no
-próprio PC, com a hora da última leitura ao lado. Se não aparecer nada, use `/usage` nele uma vez.
+Clique na engrenagem e marque **Limites de uso do Claude**. Para ver também na ilha fechada, ao lado de CPU e memória,
+marque **Limites do Claude** na aba **Mostrar**.
 
-São os limites da conta que está no terminal. Se o app do Claude usa outra conta, os dela não aparecem.
+<img src="imagens/limites.png" width="366" alt="Limites de duas contas do Claude na ilha">
+
+A ilha pergunta os números ao Claude Code, com `/usage`, de tempos em tempos. Isso não gasta nada do seu limite. Cada
+conta conectada nele aparece separada: a do Windows, a do WSL e as de outros perfis do WSL, em pastas como
+`~/.claude-trabalho`. Para acrescentar uma conta num perfil novo:
+
+```bash
+CLAUDE_CONFIG_DIR=~/.claude-trabalho claude auth login
+```
+
+O app do Claude tem um login só dele. Para ver os limites daquela conta, entre com ela no Claude Code também.
 
 ## Serviços abertos
 

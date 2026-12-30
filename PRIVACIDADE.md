@@ -32,8 +32,9 @@ inclusive os requisitos de uso limitado.
 - **Uso do PC, som, microfone e câmera:** o programa vê quais apps usam cada coisa, mas não grava áudio nem imagem.
 - **Claude Code:** se você ligar os avisos, a ilha recebe das sessões o nome do projeto, o título e o começo da última
   resposta. Isso fica só na memória e some quando a ilha fecha.
-- **Limites do Claude:** se você ligar, a ilha lê do arquivo `.claude.json` quanto do limite foi usado e o e-mail da conta,
-  para mostrar de quem é. Ela não abre o arquivo de senhas do Claude nem consulta a internet para isso.
+- **Limites do Claude:** se você ligar, a ilha pergunta ao Claude Code quanto do limite foi usado e lê, no arquivo
+  `.claude.json`, o e-mail da conta, para mostrar de quem é. Quem consulta a Anthropic é o próprio Claude Code. A ilha não
+  abre o arquivo de senhas dele.
 - **Serviços abertos:** se você ligar, a ilha lê quais programas esperam conexões e a linha de comando deles, só para dar
   um nome a cada um. A linha de comando não aparece na tela nem é guardada.
 - **Internet:** a única conexão é com o GitHub, uma vez por dia, para saber se há versão nova. O GitHub recebe o que

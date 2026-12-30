@@ -150,7 +150,7 @@ pub struct App {
     /// encerrado; e se os que não são da pessoa também aparecem.
     servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize, busca: String,
     /// Limites do Claude, e quando foram pedidos.
-    limites: Vec<limites::Conta>, lim_em: Option<Instant>,
+    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>,
     claude: claude::Sessoes, versao: Versao, procura_em: Instant,
     /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
     frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
@@ -186,7 +186,7 @@ impl App {
     fn tem(&self, chave: &str, aberta: bool) -> bool { self.itens.iter().position(|i| i.chave == chave).is_some_and(|i| self.mostra(aberta, i)) }
     /// Cada estado precisa de pelo menos um item que esteja sempre lá, então o último deles fica travado.
     fn ultimo(&self, aberta: bool, i: usize) -> bool {
-        let fixo = |c: &String| !["midia", "uso"].contains(&c.as_str()) && (aberta || c != "apps");
+        let fixo = |c: &String| !["midia", "uso", "limites"].contains(&c.as_str()) && (aberta || c != "apps");
         self.mostra(aberta, i) && fixo(&self.itens[i].chave) && if aberta { &self.cfg.aberta } else { &self.cfg.repouso }.iter().filter(|c| fixo(c)).count() == 1
     }
     pub fn tem_wsl(&self) -> bool { self.distro.is_some() }
@@ -223,11 +223,16 @@ impl App {
         COM_CLAUDE.store(tem, Relaxed);
         if !tem && self.ultima_vista == Vista::Claude { self.ultima_vista = Vista::Aberta }
     }
-    /// Só lê com a aba aberta: fechada, ninguém está vendo.
+    /// Só lê o que alguém está vendo. Perguntar abre o Claude Code por um ou dois segundos, então é de vez em quando.
     fn le_limites(&mut self) {
-        if !self.cfg.limites || self.vista != Vista::Claude || self.lim_em.is_some_and(|t| t.elapsed().as_secs() < 30) { return }
+        let aba = self.vista == Vista::Claude;
+        if !self.cfg.limites || self.oculta || self.jogando() || !aba && !self.tem("limites", false) { return }
+        let faz = |t: Option<Instant>, s: u64| t.is_none_or(|t| t.elapsed().as_secs() >= s);
+        let pergunta = faz(self.lim_pergunta, if aba { 180 } else { 600 });
+        if !pergunta && !(aba && faz(self.lim_em, 30)) { return }
         self.lim_em = Some(Instant::now());
-        limites::le_tudo(&self.saida);
+        if pergunta { self.lim_pergunta = self.lim_em }
+        limites::le_tudo(&self.saida, pergunta);
     }
 
     /// Um recado do Claude Code.
@@ -487,7 +492,7 @@ impl App {
                         None => if pediu { self.avisa(hwnd, "Não consegui falar com o GitHub".into()) } else { self.procura_em = Instant::now() + Duration::from_secs(3600) },
                     }
                 }
-                Evento::Limites(l) => if self.cfg.limites { self.muda_tamanho(|a| a.limites = l) },
+                Evento::Limites(l) => if self.cfg.limites { self.muda_tamanho(|a| a.limites = limites::junta(std::mem::take(&mut a.limites), l)) },
                 Evento::Servicos(l) => self.chegaram_servicos(l),
                 Evento::Trocou(Ok(())) => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
                 Evento::Trocou(Err(m)) => {
@@ -562,7 +567,9 @@ impl App {
             },
             Acao::ClaudeVai(n) => { if !self.claude.abre(n) { self.avisa(hwnd, "Não achei a janela dessa sessão".into()) } return self.vai(hwnd, Vista::Repouso) }
             Acao::Claude => { let liga = !self.tem_claude(); self.avisa(hwnd, if liga { "Ligando os avisos…" } else { "Desligando os avisos…" }.into()); claude::muda(&self.saida, liga) }
-            Acao::Limites => { self.cfg.limites = !self.cfg.limites; self.cfg.salva(); (self.limites, self.lim_em) = Default::default(); self.aba_claude() }
+            Acao::Limites => { self.cfg.limites = !self.cfg.limites; self.cfg.salva(); (self.limites, self.lim_em, self.lim_pergunta) = Default::default(); self.aba_claude() }
+            // Marcar na ilha fechada também liga a leitura.
+            Acao::LimPilula(i) => { if !self.cfg.limites && self.mostra(false, i) { self.cfg.limites = true; self.cfg.salva(); self.aba_claude() } else { let liga = !self.mostra(false, i); self.clica(hwnd, Acao::Marca(false, i)); if liga && !self.cfg.limites { self.clica(hwnd, Acao::Limites) } } }
             Acao::Servicos => {
                 self.cfg.servicos = !self.cfg.servicos;
                 self.cfg.salva();
@@ -1164,6 +1171,7 @@ fn main() -> Result<()> {
         let bateria = sensores::bateria();
         itens.extend([item("midia", "Música tocando", ""), item("uso", "Microfone e câmera em uso", ""), item("rede", "Internet", "")]);
         if bateria.is_some() { itens.push(item("bateria", "Bateria", "")) }
+        itens.push(item("limites", "Limites do Claude", "Claude"));
 
         let mut anima = BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut anima).cast()), Default::default());
@@ -1193,7 +1201,7 @@ fn main() -> Result<()> {
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
             alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
             servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0, busca: String::new(),
-            limites: Vec::new(), lim_em: None,
+            limites: Vec::new(), lim_em: None, lim_pergunta: None,
             claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,
