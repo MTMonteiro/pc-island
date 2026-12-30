@@ -16,6 +16,8 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE};
 use windows::Win32::System::IO::*;
 
 const ID: &str = "fdihpdmdogjbgmdajkdeioamjbclidbg";
+/// A mesma extensão, instalada pela Chrome Web Store. A loja dá outro ID.
+const ID_LOJA: &str = "kemdmhobkcdakmpghnkabakbaekdpnnm";
 const HOST: &str = "com.pcisland.abas";
 const NAVEGADORES: [&str; 4] = ["Google\\Chrome", "Microsoft\\Edge", "BraveSoftware\\Brave-Browser", "Chromium"];
 const MAIOR: usize = 512 << 10;
@@ -49,8 +51,16 @@ impl Abas {
     /// O navegador ainda usa arquivos antigos da extensão? Quem recarrega é o usuário, para não cair no meio de uma chamada.
     pub fn antiga(&self) -> bool { self.l.lock().unwrap().iter().any(|l| l.versao != versao_nova()) }
     pub fn tem(&self, marca: &str) -> bool { self.l.lock().unwrap().iter().any(|l| l.navegador == marca) }
-    /// Abas por navegador, com o nome que a extensão informou.
-    pub fn todas(&self) -> Vec<(String, Vec<Aba>)> { self.l.lock().unwrap().iter().map(|l| (l.navegador.clone(), l.abas.clone())).collect() }
+    /// Abas por navegador, com o nome que a extensão informou. Quem tem a extensão da loja e a instalada à mão ao mesmo
+    /// tempo manda cada aba duas vezes: vale a primeira. O número da aba não se repete entre perfis do mesmo navegador.
+    pub fn todas(&self) -> Vec<(String, Vec<Aba>)> {
+        let mut r: Vec<(String, Vec<Aba>)> = Vec::new();
+        for l in self.l.lock().unwrap().iter() {
+            let novas = l.abas.iter().filter(|a| !r.iter().any(|(n, v)| *n == l.navegador && v.iter().any(|b| b.id == a.id))).cloned().collect();
+            r.push((l.navegador.clone(), novas));
+        }
+        r
+    }
 
     /// Pede um resumo de como a página toca o som, gravado em `diagnostico.txt`. Fica só neste PC.
     pub fn diagnostica(&self, conexao: u32, id: i64) { if let Some(l) = self.l.lock().unwrap().iter().find(|l| l.n == conexao) { let _ = l.cano.quadro(&format!("diag {id}")); } }
@@ -265,9 +275,9 @@ fn grava(ext: &std::path::Path) -> Option<()> {
 
 pub fn pasta_da_extensao() -> Option<std::path::PathBuf> { pasta().map(|p| p.join("extensao")).filter(|e| e.is_dir()) }
 
-/// Ao iniciar, deixa a extensão e a ponte iguais às deste executável, se o usuário já as tiver criado.
-/// Assim tudo continua funcionando quando o app é atualizado ou muda de pasta.
-pub fn atualiza() { if pasta_da_extensao().is_some() { prepara(); } }
+/// Ao iniciar, deixa a extensão e a ponte iguais às deste executável. Assim tudo continua funcionando quando o app é
+/// atualizado ou muda de pasta, e a extensão da loja se conecta sem nenhum passo na ilha.
+pub fn atualiza() { prepara(); }
 
 /// Um navegador instalado neste PC que aceita a extensão.
 pub struct Navegador { pub nome: &'static str, pub marca: &'static str, pub endereco: &'static str, pub exe: String }
@@ -293,7 +303,7 @@ pub fn prepara() -> Option<std::path::PathBuf> {
     grava(&ext)?;
     let exe = std::env::current_exe().ok()?.display().to_string().replace('\\', "\\\\");
     let man = p.join("ponte.json");
-    std::fs::write(&man, format!("{{\n  \"name\": \"{HOST}\",\n  \"description\": \"PC Island\",\n  \"path\": \"{exe}\",\n  \"type\": \"stdio\",\n  \"allowed_origins\": [\"chrome-extension://{ID}/\"]\n}}\n")).ok()?;
+    std::fs::write(&man, format!("{{\n  \"name\": \"{HOST}\",\n  \"description\": \"PC Island\",\n  \"path\": \"{exe}\",\n  \"type\": \"stdio\",\n  \"allowed_origins\": [\"chrome-extension://{ID}/\", \"chrome-extension://{ID_LOJA}/\"]\n}}\n")).ok()?;
     let u: Vec<u16> = man.display().to_string().encode_utf16().chain([0]).collect();
     for n in NAVEGADORES {
         // Só onde o navegador existe para este usuário.
@@ -384,6 +394,13 @@ mod testes {
         abas.l.lock().unwrap().retain(|l| l.n != 2);
         assert_eq!((abas.descansadas(), abas.paradas()), (Some(1), Some(3)));
         assert_eq!(ouve(&novo[0].1), "\"descansa 45\"");
+    }
+    #[test]
+    fn extensao_instalada_duas_vezes_nao_repete_abas() {
+        let abas = Abas::default();
+        let c = ["d1", "d2", "d3"].map(par);
+        for (i, t) in ["Google Chrome\t1.5\n7\t100\t0\t1\tA\n8\t100\t0\t1\tB", "Google Chrome\t1.5\n7\t100\t0\t1\tA\n9\t100\t0\t1\tC", "Brave\t1.5\n7\t100\t0\t1\tD"].iter().enumerate() { abas.recebe(i as u32 + 1, &c[i].0, separa(t, i as u32 + 1).unwrap()); }
+        assert_eq!(abas.todas().iter().map(|(_, v)| v.iter().map(|a| a.id).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![7, 8], vec![9], vec![7]]);
     }
     #[test]
     fn so_a_extensao_nova_descansa_abas() {

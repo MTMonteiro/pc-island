@@ -9,8 +9,8 @@ Rode `python3 loja/monta.py` para gerar o pacote `loja/pc-island-extensao-<vers�
 2. Preencha o nome de editor e confirme o e-mail de contato. Declare se você é comerciante ("trader"); um projeto
    gratuito e pessoal normalmente não é.
 3. Clique em **Novo item**, envie o zip e copie os textos abaixo. **Ainda não envie para análise.**
-4. Copie o **ID do item** e acrescente-o em `allowed_origins`, em `app/src/abas.rs`. Sem isso, o navegador não deixa a
-   versão da loja falar com a ilha. Publique uma versão da ilha com essa mudança.
+4. O **ID do item** é `kemdmhobkcdakmpghnkabakbaekdpnnm`, já aceito pela ilha a partir da 0.2.1 (`ID_LOJA`, em
+   `app/src/abas.rs`). Um item novo teria outro ID e precisaria entrar ali.
 5. Envie para análise. Costuma levar alguns dias, e pode passar de uma semana porque a extensão acessa todos os sites.
 
 ## Textos
@@ -51,6 +51,15 @@ mesmo computador.
 | `storage` | Lembrar o volume de cada aba enquanto o navegador está aberto |
 | `nativeMessaging` | Conversar com o programa PC Island, no mesmo computador |
 | Acesso a todos os sites | O som pode vir de qualquer site, e o volume só pode ser ajustado dentro da própria página |
+
+**Instruções de teste (para quem analisa):**
+
+> This extension is the companion of PC Island, a free and open source Windows app. It does nothing on its own.
+> 1. On Windows 11, download pc-island.exe from https://github.com/MTMonteiro/pc-island/releases/latest and run it.
+>    It is not code-signed yet, so SmartScreen may ask for confirmation. No installer, no account.
+> 2. Reload this extension and play a video in any tab.
+> 3. Move the mouse to the top center of the screen to open the island and choose "Som" (Sound).
+> 4. The tab is listed there; drag its slider to change only that tab's volume.
 
 **Código remoto:** não. Tudo vem no pacote.
 
