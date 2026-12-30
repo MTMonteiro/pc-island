@@ -13,6 +13,7 @@ mod json;
 mod leitura;
 mod limites;
 mod midia;
+mod monitor;
 mod posicao;
 mod processos;
 mod sensores;
