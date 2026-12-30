@@ -30,6 +30,7 @@ processador, medidos no PC em que foi desenvolvida.
 **Claude Code**
 - Avisa quando uma sessão termina, para com erro ou espera uma resposta sua. Um clique leva até ela.
 - Funciona com sessões do app do Claude, do terminal e do VS Code, no Windows e no WSL.
+- Mostra quanto do limite da sessão e da semana já foi usado, e quando renova.
 
 <img src="imagens/claude.png" width="366" alt="Lista de sessões do Claude Code na ilha">
 
@@ -85,6 +86,13 @@ Windows e no WSL, sem mexer no que já está lá, e guarda uma cópia do arquivo
 Desmarcar tira os ganchos. Para incluir o WSL, ele precisa estar ligado na hora de marcar.
 
 Sessões que já estavam abertas costumam pegar a mudança sozinhas; se alguma não avisar, abra de novo.
+
+## Limites de uso do Claude
+
+Clique na engrenagem e marque **Limites de uso do Claude**. A ilha lê os números que o Claude Code do terminal guarda no
+próprio PC, com a hora da última leitura ao lado. Se não aparecer nada, use `/usage` nele uma vez.
+
+São os limites da conta que está no terminal. Se o app do Claude usa outra conta, os dela não aparecem.
 
 ## Serviços abertos
 

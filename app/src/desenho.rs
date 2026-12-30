@@ -29,14 +29,14 @@ const USO: f32 = 40.0; const REDE: f32 = 34.0; const DESCANSO: f32 = 42.0; const
 const FEITO: &str = "\u{E73E}"; const PERGUNTA: &str = "\u{E9CE}"; const ERRO: &str = "\u{E7BA}";
 const CAMERA: &str = "\u{E722}"; const TRABALHA: &str = "\u{E895}"; const VOLTA: &str = "\u{E892}"; const TOCA: &str = "\u{E768}"; const PARA: &str = "\u{E769}"; const PULA: &str = "\u{E893}";
 const PONTA: f32 = 74.0; const PASSO: f32 = 60.0;
-const CLAUDE: f32 = 52.0; pub const SERV_MAX: usize = 7; const PORTA: f32 = 66.0; const BUSCA: f32 = 46.0; const LUPA: &str = "\u{E721}"; const XIS: &str = "\u{E711}"; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
+const CLAUDE: f32 = 52.0; const LIM_CAB: f32 = 30.0; const LIM: f32 = 27.0; const LIM_FIM: f32 = 9.0; pub const SERV_MAX: usize = 7; const PORTA: f32 = 66.0; const BUSCA: f32 = 46.0; const LUPA: &str = "\u{E721}"; const XIS: &str = "\u{E711}"; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
 const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str = "\u{E720}"; const SEM_MIC: &str = "\u{F781}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    ClaudeVai(u32), Claude, Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, Limites, Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -254,10 +254,10 @@ impl App {
             Vista::Som => (LARG, self.alt_som()),
             Vista::Foco => (LARG, self.alt_foco()),
             Vista::Servicos => (LARG, ABAS + BUSCA + CLAUDE * self.servicos_a_vista().len().clamp(1, SERV_MAX) as f32 + 42.0),
-            Vista::Claude => (LARG, ABAS + CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32),
+            Vista::Claude => (LARG, ABAS + self.alt_limites() + if self.tem_claude() { CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32 } else { 0.0 }),
             Vista::Guia => (LARG, 44.0 + 42.0 + PASSO * 3.0 + 50.0),
             Vista::Mostrar => (LARG, ABAS + 8.0 + 31.0 * (self.itens.len() + 1) as f32 + 8.0 + 48.0),
-            Vista::Editor => (LARG, ABAS + 39.0 * 13.0 + 48.0),
+            Vista::Editor => (LARG, ABAS + 39.0 * 14.0 + 48.0),
             Vista::Tema => (LARG, ABAS + 34.0 + 106.0 + 40.0 + 101.0 + 120.0 + 48.0),
         }
     }
@@ -627,14 +627,54 @@ impl App {
         q.texto(&s, F::T12, ret(14.0, y + 1.0, e, y + 42.0), NEVOA, Em::Esq);
     }
 
+    fn alt_limites(&self) -> f32 {
+        if !self.cfg.limites { 0.0 } else if self.limites.is_empty() { CLAUDE } else { self.limites.iter().map(|c| LIM_CAB + c.limites.len() as f32 * LIM + LIM_FIM).sum() }
+    }
+
+    fn d_limites(&self, q: &mut Quadro) {
+        let mut y = 0.0;
+        if self.limites.is_empty() {
+            let lendo = self.lim_em.is_none_or(|t| t.elapsed().as_secs() < 3);
+            q.texto(if lendo { "Lendo os limites…" } else { "Ainda não há limites para mostrar" }, F::T13, ret(14.0, 6.0, LARG - 14.0, 28.0), AREIA, Em::Esq);
+            q.texto("Use /usage no Claude Code do terminal para ele guardar os números", F::T12, ret(14.0, 26.0, LARG - 14.0, 46.0), NEVOA, Em::Esq);
+            y = CLAUDE;
+        }
+        for (n, c) in self.limites.iter().enumerate() {
+            if n > 0 { q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0) }
+            let s = (crate::limites::hoje() - c.lido).max(0) as u64;
+            let ha = if s < 60 { "lido agora".into() } else { format!("lido há {}", tempo(s)) };
+            let w = q.d.larg(&ha, F::T12) + 2.0;
+            q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 7.0, LARG - 14.0, y + 29.0), NEVOA, Em::Dir);
+            q.texto(&format!("Limites de {}", c.nome), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
+            y += LIM_CAB;
+            for l in &c.limites {
+                let (pct, volta) = l.agora();
+                let m = y + LIM / 2.0;
+                q.texto(&l.nome, F::T13, ret(14.0, y, 124.0, y + LIM), AREIA, Em::Esq);
+                let (e, d) = (128.0, 262.0);
+                q.redonda(ret(e, m - 3.0, d, m + 3.0), 3.0, BORDA, 1.0);
+                // Perto do fim a cor muda, para dar tempo de se organizar.
+                if pct > 0.0 { q.redonda(ret(e, m - 3.0, e + (d - e) * (pct / 100.0).clamp(0.045, 1.0), m + 3.0), 3.0, if pct >= 80.0 { ROSA } else { ESPUMA }, 1.0) }
+                q.texto(&format!("{pct:.0}%"), F::N15, ret(d, y + 1.0, d + 48.0, y + LIM + 1.0), AREIA, Em::Dir);
+                q.texto(&volta, F::T12, ret(d + 56.0, y, LARG - 14.0, y + LIM), NEVOA, Em::Dir);
+                y += LIM;
+            }
+            y += LIM_FIM;
+        }
+        if self.tem_claude() { q.caixa(ret(0.0, y - 1.0, LARG, y), LINHA, 1.0) }
+    }
+
     fn d_claude(&self, q: &mut Quadro) {
+        let topo = self.alt_limites();
+        if self.cfg.limites { self.d_limites(q) }
+        if !self.tem_claude() { return }
         let v = self.claude.ordem();
         if v.is_empty() {
-            q.texto("Nenhuma sessão por enquanto", F::T13, ret(14.0, 6.0, LARG - 14.0, 28.0), AREIA, Em::Esq);
-            q.texto("Elas aparecem quando você manda uma mensagem no Claude Code", F::T12, ret(14.0, 26.0, LARG - 14.0, 46.0), NEVOA, Em::Esq);
+            q.texto("Nenhuma sessão por enquanto", F::T13, ret(14.0, topo + 6.0, LARG - 14.0, topo + 28.0), AREIA, Em::Esq);
+            q.texto("Elas aparecem quando você manda uma mensagem no Claude Code", F::T12, ret(14.0, topo + 26.0, LARG - 14.0, topo + 46.0), NEVOA, Em::Esq);
         }
         for (i, s) in v.into_iter().enumerate() {
-            let y = i as f32 * CLAUDE;
+            let y = topo + i as f32 * CLAUDE;
             let r = ret(0.0, y, LARG, y + CLAUDE);
             if i > 0 { q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0) }
             if q.sob(&r) { q.caixa(ret(0.0, y + 1.0, LARG, y + CLAUDE), REALCE, q.alfa) }
@@ -1095,7 +1135,7 @@ impl App {
     fn d_editor(&self, q: &mut Quadro) {
         let mut y = 0.0;
         for (s, on, a) in [("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
-            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisos do Claude Code", self.tem_claude(), Acao::Claude), ("Serviços abertos, para quem programa", self.cfg.servicos, Acao::Servicos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)] {
+            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Avisos do Claude Code", self.tem_claude(), Acao::Claude), ("Limites de uso do Claude", self.cfg.limites, Acao::Limites), ("Serviços abertos, para quem programa", self.cfg.servicos, Acao::Servicos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)] {
             let l = ret(0.0, y + 1.0, LARG, y + 39.0);
             if q.sob(&l) { q.caixa(l, REALCE, q.alfa) }
             q.texto(s, F::T13, ret(14.0, l.top, 340.0, l.bottom), AREIA, Em::Esq);

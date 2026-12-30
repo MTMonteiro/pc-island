@@ -45,6 +45,7 @@ pub enum Evento {
     /// Os avisos do Claude Code foram ligados ou desligados, ou não deu.
     ClaudeMudou { liga: bool, ok: bool, texto: String },
     Servicos(crate::servicos::Lido),
+    Limites(Vec<crate::limites::Conta>),
     /// Resposta do GitHub: `None` se não deu para perguntar; dentro, a versão nova, se houver.
     Versao { achou: Option<Option<crate::atualiza::Nova>>, pediu: bool },
     Trocou(std::result::Result<(), &'static str>),
