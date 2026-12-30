@@ -36,7 +36,7 @@ const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str 
 pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConfirma, WslInicia, WslLibera, Editar, Pronto, Padrao, Sair, Marca(bool, usize), Desliza(Qual), Inicio, Esconde, Volta, Ver, Aba(Vista), Pct(usize), Mudo(usize), Lista(bool), Usa(bool, usize), Guia, Nav(usize), GuiaAbre, GuiaPasta, GuiaFim, CopiaExt,
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
-    ClaudeVai(u32), Claude, Limites, LimPilula(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    ClaudeVai(u32), Claude, Limites, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -651,7 +651,13 @@ impl App {
             q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 7.0, LARG - 14.0, y + 29.0), NEVOA, Em::Dir);
             q.texto(&format!("{}: {}", crate::limites::rotulo(n), c.nome), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
             y += LIM_CAB;
-            if c.limites.is_empty() { q.texto(&format!("Entre nesta conta no Claude Code do {} para ver os limites", c.onde), F::T12, ret(14.0, y - 2.0, LARG - 14.0, y + LIM - 2.0), AREIA, Em::Esq); y += LIM }
+            if c.limites.is_empty() {
+                let abrindo = self.entrando.as_ref() == Some(&c.id);
+                let e = if self.entrando.is_none() { q.botao(LARG - 8.0, y + 11.0, "Entrar", true, Some(Acao::Entra(n))) } else { LARG - 14.0 };
+                let s = if abrindo { "Termine o login na janela que abriu".into() } else { format!("Esta conta saiu do Claude Code do {}", c.onde) };
+                q.texto(&s, F::T13, ret(14.0, y - 3.0, e, y + LIM - 3.0), AREIA, Em::Esq);
+                y += LIM;
+            }
             for l in &c.limites {
                 let (pct, volta) = l.agora();
                 let m = y + LIM / 2.0;

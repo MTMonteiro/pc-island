@@ -150,7 +150,7 @@ pub struct App {
     /// encerrado; e se os que não são da pessoa também aparecem.
     servicos: servicos::Lido, serv_em: Option<Instant>, serv_lendo: bool, serv_ronda: Instant, vigia_serv: servicos::Vigia, conf_serv: Option<servicos::Chave>, serv_todos: bool, rola_serv: usize, busca: String,
     /// Limites do Claude, e quando foram pedidos.
-    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>,
+    limites: Vec<limites::Conta>, lim_em: Option<Instant>, lim_pergunta: Option<Instant>, entrando: Option<String>,
     claude: claude::Sessoes, versao: Versao, procura_em: Instant,
     /// A janela em uso; o último jogo visto, e há quantas leituras ele saiu da frente.
     frente: jogo::Frente, jogo_pid: u32, fora_do_jogo: u32,
@@ -492,6 +492,7 @@ impl App {
                         None => if pediu { self.avisa(hwnd, "Não consegui falar com o GitHub".into()) } else { self.procura_em = Instant::now() + Duration::from_secs(3600) },
                     }
                 }
+                Evento::Entrou => self.entrando = None,
                 Evento::Limites(l) => if self.cfg.limites { self.muda_tamanho(|a| a.limites = limites::junta(std::mem::take(&mut a.limites), l)) },
                 Evento::Servicos(l) => self.chegaram_servicos(l),
                 Evento::Trocou(Ok(())) => unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
@@ -568,6 +569,7 @@ impl App {
             Acao::ClaudeVai(n) => { if !self.claude.abre(n) { self.avisa(hwnd, "Não achei a janela dessa sessão".into()) } return self.vai(hwnd, Vista::Repouso) }
             Acao::Claude => { let liga = !self.tem_claude(); self.avisa(hwnd, if liga { "Ligando os avisos…" } else { "Desligando os avisos…" }.into()); claude::muda(&self.saida, liga) }
             Acao::Limites => { self.cfg.limites = !self.cfg.limites; self.cfg.salva(); (self.limites, self.lim_em, self.lim_pergunta) = Default::default(); self.aba_claude() }
+            Acao::Entra(i) => if let Some(c) = self.limites.get(i).cloned() { self.entrando = Some(c.id.clone()); limites::entra(&self.saida, c) },
             // Marcar na ilha fechada também liga a leitura.
             Acao::LimPilula(i) => { if !self.cfg.limites && self.mostra(false, i) { self.cfg.limites = true; self.cfg.salva(); self.aba_claude() } else { let liga = !self.mostra(false, i); self.clica(hwnd, Acao::Marca(false, i)); if liga && !self.cfg.limites { self.clica(hwnd, Acao::Limites) } } }
             Acao::Servicos => {
@@ -1201,7 +1203,7 @@ fn main() -> Result<()> {
             conf: None, conf_wsl: false, wsl: Wsl::Lendo, distro,
             alerta: Default::default(), fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() }, pomo,
             servicos: Default::default(), serv_em: None, serv_lendo: false, serv_ronda: Instant::now() + servicos::RONDA.min(Duration::from_secs(90)), vigia_serv: Default::default(), conf_serv: None, serv_todos: false, rola_serv: 0, busca: String::new(),
-            limites: Vec::new(), lim_em: None, lim_pergunta: None,
+            limites: Vec::new(), lim_em: None, lim_pergunta: None, entrando: None,
             claude: Default::default(), versao: Versao::Nada, procura_em: Instant::now() + Duration::from_secs(60), frente: Default::default(), jogo_pid: 0, fora_do_jogo: 99, contas: Vec::new(), ultimo_tique: Instant::now(), edita: None, digitando: false, antes: HWND::default(),
             vigia: Default::default(),
             zonas: Vec::new(), mouse: None, apertou: None, sob: None, pede, chega, saida,

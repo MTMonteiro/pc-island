@@ -46,6 +46,8 @@ pub enum Evento {
     ClaudeMudou { liga: bool, ok: bool, texto: String },
     Servicos(crate::servicos::Lido),
     Limites(Vec<crate::limites::Conta>),
+    /// A janela de login do Claude Code fechou, tenha dado certo ou não.
+    Entrou,
     /// Resposta do GitHub: `None` se não deu para perguntar; dentro, a versão nova, se houver.
     Versao { achou: Option<Option<crate::atualiza::Nova>>, pediu: bool },
     Trocou(std::result::Result<(), &'static str>),

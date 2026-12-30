@@ -96,7 +96,7 @@ marque **Limites do Claude** na aba **Mostrar**.
 
 A ilha pergunta os números ao Claude Code, com `/usage`, de tempos em tempos. Isso não gasta nada do seu limite. Cada
 conta conectada nele aparece separada: a do Windows, a do WSL e as de outros perfis do WSL, em pastas como
-`~/.claude-trabalho`. Para acrescentar uma conta num perfil novo:
+`~/.claude-trabalho`. Se uma delas perder o login, o botão **Entrar** abre o login do próprio Claude Code. Para acrescentar uma conta num perfil novo:
 
 ```bash
 CLAUDE_CONFIG_DIR=~/.claude-trabalho claude auth login

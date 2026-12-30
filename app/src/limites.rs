@@ -13,7 +13,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 pub struct Limite { pub nome: String, pub pct: f32, pub volta: Option<i64> }
 /// Uma conta do Claude, com a hora em que os números foram lidos. Sem limites, é uma conta que precisa entrar de novo.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Conta { id: String, pub nome: String, pub onde: &'static str, pub lido: i64, pub limites: Vec<Limite> }
+pub struct Conta { pub id: String, pub nome: String, email: String, perfil: String, pub onde: &'static str, pub lido: i64, pub limites: Vec<Limite> }
 
 /// Segundos desde 1970 de uma data como "2026-12-30T16:40:00+00:00".
 fn instante(s: &str) -> Option<i64> {
@@ -71,7 +71,7 @@ fn do_arquivo(json: &str, onde: &'static str) -> Option<Conta> {
     let dono = raiz.campo("oauthAccount")?;
     let id = dono.diz("accountUuid");
     if id.is_empty() { return None }
-    let mut c = Conta { id: id.into(), nome: dono.diz("emailAddress").split('@').next().unwrap_or("").into(), onde, lido: 0, limites: vec![] };
+    let mut c = Conta { id: id.into(), nome: dono.diz("emailAddress").split('@').next().unwrap_or("").into(), email: dono.diz("emailAddress").into(), perfil: String::new(), onde, lido: 0, limites: vec![] };
     // Se a pessoa trocou de conta, os números guardados ainda são da outra.
     if let Some((g, u)) = raiz.campo("cachedUsageUtilization").filter(|g| g.diz("accountUuid") == id).and_then(|g| Some((g, g.campo("utilization")?))) {
         c.limites = lista(json, u);
@@ -90,25 +90,46 @@ fn da_resposta(t: &str) -> Vec<Limite> {
 /// Sem ganchos, sem servidores e sem guardar conversa: só a pergunta.
 const PERGUNTA: [&str; 9] = ["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config"];
 
+fn casa() -> Option<PathBuf> { std::env::var_os("USERPROFILE").map(PathBuf::from) }
+fn claude_do_windows() -> PathBuf { casa().map(|c| c.join(".local\\bin\\claude.exe")).filter(|p| p.is_file()).unwrap_or_else(|| "claude.exe".into()) }
+
+/// Abre o login do próprio Claude Code, numa janela dele, já com o e-mail da conta. A senha fica entre a pessoa e o navegador.
+pub fn entra(s: &Saida, c: Conta) {
+    let s = s.clone();
+    std::thread::spawn(move || {
+        if crate::som::SO.is_some() { std::thread::sleep(std::time::Duration::from_secs(3)); return s.manda(Evento::Entrou) }
+        let mut args = vec!["auth", "login"];
+        if c.email.contains('@') && c.email.starts_with(|c: char| c.is_ascii_alphanumeric()) && c.email.chars().all(|c| c.is_ascii_alphanumeric() || "._%+-@".contains(c)) { args.extend(["--email", &c.email]) }
+        let mut p = if c.onde == "Windows" { Command::new(claude_do_windows()) } else { let mut p = Command::new("wsl.exe"); p.args(["--exec", "sh", "-c", ENTRA, &c.perfil]); p };
+        let _ = p.args(args).creation_flags(0x10).status(); // CREATE_NEW_CONSOLE
+        s.manda(Evento::Entrou);
+        le_tudo(&s, true);
+    });
+}
+
 fn le_windows(pergunta: bool) -> Option<Conta> {
-    let casa = PathBuf::from(std::env::var_os("USERPROFILE")?);
+    let casa = casa()?;
     let mut c = do_arquivo(&std::fs::read_to_string(casa.join(".claude.json")).ok()?, "Windows")?;
     if pergunta {
-        let fixo = casa.join(".local\\bin\\claude.exe");
-        let exe = if fixo.is_file() { fixo } else { "claude.exe".into() };
-        let r = Command::new(exe).args(PERGUNTA).current_dir(std::env::temp_dir()).creation_flags(0x0800_0000).stdin(Stdio::null()).stderr(Stdio::null()).output();
+        let r = Command::new(claude_do_windows()).args(PERGUNTA).current_dir(std::env::temp_dir()).creation_flags(0x0800_0000).stdin(Stdio::null()).stderr(Stdio::null()).output();
         if let Ok(o) = r { let v = da_resposta(&String::from_utf8_lossy(&o.stdout)); if !v.is_empty() { (c.limites, c.lido) = (v, hoje()) } }
     }
     Some(c)
 }
 
+/// Acha o Claude Code no WSL: o `sh` sem login não conhece as pastas em que ele costuma ficar.
+macro_rules! acha_claude { () => { r#"cd || exit 5; c=; for x in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" "$(command -v claude)" "$HOME"/.nvm/versions/node/*/bin/claude; do [ -x "$x" ] && { c=$x; break; }; done"# } }
+
 /// Cada perfil do WSL: o principal e os `.claude-algumacoisa` que já tiveram login.
-const SCRIPT: &str = r#"cd || exit 5; c=; for x in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" "$(command -v claude)" "$HOME"/.nvm/versions/node/*/bin/claude; do [ -x "$x" ] && { c=$x; break; }; done
+const SCRIPT: &str = concat!(acha_claude!(), r#"
 for d in .claude .claude-*; do [ -f "$d/.credentials.json" ] || continue
 j=$d/.claude.json; [ "$d" = .claude ] && j=.claude.json; [ -f "$j" ] || continue
-echo '#perfil'; tr -d '\n' < "$j"; echo
+printf '#perfil %s\n' "$d"; tr -d '\n' < "$j"; echo
 [ "$0" = sim ] && [ -n "$c" ] && ( [ "$d" = .claude ] || export CLAUDE_CONFIG_DIR="$HOME/$d"; cd /tmp && PATH="$(dirname "$c"):$PATH" timeout 8 "$c" "$@" < /dev/null 2>/dev/null | grep '"usage_report"' )
-done; exit 0"#;
+done; exit 0"#);
+/// O login de um perfil: o nome da pasta vem em `$0`, e o que pedir ao Claude Code, no resto.
+const ENTRA: &str = concat!(acha_claude!(), r#"
+[ -n "$c" ] || exit 6; [ "$0" = .claude ] || export CLAUDE_CONFIG_DIR="$HOME/$0"; PATH="$(dirname "$c"):$PATH" exec "$c" "$@""#);
 
 /// Nunca liga o WSL.
 fn le_wsl(pergunta: bool) -> Vec<Conta> {
@@ -119,9 +140,11 @@ fn le_wsl(pergunta: bool) -> Vec<Conta> {
 }
 
 fn dos_perfis(t: &str) -> Vec<Conta> {
-    t.split("#perfil\n").skip(1).filter_map(|p| {
+    t.split("#perfil ").skip(1).filter_map(|p| {
+        let (pasta, p) = p.split_once('\n')?;
         let (json, resto) = p.split_once('\n')?;
         let mut c = do_arquivo(json, "WSL")?;
+        c.perfil = pasta.into();
         let v = da_resposta(resto);
         if !v.is_empty() { (c.limites, c.lido) = (v, hoje()) }
         Some(c)
@@ -158,9 +181,9 @@ pub fn principal(c: &Conta) -> Option<f32> {
 fn exemplo() -> Vec<Conta> {
     let l = |n: &str, pct, h: i64| Limite { nome: n.into(), pct, volta: Some(hoje() + h * 3600) };
     vec![
-        Conta { id: "a".into(), nome: "conta-pessoal".into(), onde: "WSL", lido: hoje(), limites: vec![l("Sessão", 42.0, 3), l("Semana", 61.0, 60)] },
-        Conta { id: "b".into(), nome: "conta-trabalho".into(), onde: "WSL", lido: hoje() - 180, limites: vec![l("Sessão", 12.0, 2), l("Semana", 87.0, 90)] },
-        Conta { id: "c".into(), nome: "conta-antiga".into(), onde: "Windows", lido: 0, limites: vec![] },
+        Conta { id: "a".into(), nome: "conta-pessoal".into(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje(), limites: vec![l("Sessão", 42.0, 3), l("Semana", 61.0, 60)] },
+        Conta { id: "b".into(), nome: "conta-trabalho".into(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje() - 180, limites: vec![l("Sessão", 12.0, 2), l("Semana", 87.0, 90)] },
+        Conta { id: "c".into(), nome: "conta-antiga".into(), email: String::new(), perfil: String::new(), onde: "Windows", lido: 0, limites: vec![] },
     ]
 }
 
@@ -182,8 +205,9 @@ mod testes {
     #[test]
     fn le_a_resposta_de_cada_perfil() {
         let r = r#"{"type":"assistant","usage_report":{"session":{},"rate_limits":{"limits":[{"kind":"session","percent":55,"resets_at":null}]}}}"#;
-        let v = dos_perfis(&format!("lixo\n#perfil\n{J}\n{r}\n#perfil\n{}\n#perfil\nquebrado\n", J.replace("u1", "u9").replace("fulano", "beltrano")));
+        let v = dos_perfis(&format!("lixo\n#perfil .claude\n{J}\n{r}\n#perfil .claude-b\n{}\n#perfil x\nquebrado\n", J.replace("u1", "u9").replace("fulano", "beltrano")));
         assert_eq!(v.iter().map(|c| (c.nome.as_str(), c.limites[0].pct, c.lido == 1_798_637_269)).collect::<Vec<_>>(), [("fulano", 55.0, false), ("beltrano", 10.0, true)]);
+        assert_eq!((v[1].perfil.as_str(), v[1].email.as_str()), (".claude-b", "beltrano@x.com"));
         for sem in ["", "{\"usage_report\":{\"rate_limits\":null}}", "{\"usage_report\""] { assert!(da_resposta(sem).is_empty()) }
     }
     #[test]
@@ -197,7 +221,7 @@ mod testes {
     }
     #[test]
     fn mesma_conta_em_varios_perfis() {
-        let c = |id: &str, lido, pct: &[f32]| Conta { id: id.into(), nome: String::new(), onde: "", lido, limites: pct.iter().map(|p| Limite { nome: String::new(), pct: *p, volta: None }).collect() };
+        let c = |id: &str, lido, pct: &[f32]| Conta { id: id.into(), nome: String::new(), email: String::new(), perfil: String::new(), onde: "", lido, limites: pct.iter().map(|p| Limite { nome: String::new(), pct: *p, volta: None }).collect() };
         let r = junta(vec![], vec![c("z", 0, &[]), c("a", 5, &[1.0]), c("a", 9, &[2.0]), c("b", 1, &[3.0])]);
         assert_eq!(r.iter().map(|c| (c.id.as_str(), c.lido)).collect::<Vec<_>>(), [("a", 9), ("b", 1), ("z", 0)]);
         let r = junta(r, vec![c("b", 7, &[4.0]), c("a", 3, &[9.0])]);
