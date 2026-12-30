@@ -19,7 +19,14 @@ extern "system" {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Lado { Windows, Wsl }
 #[derive(Clone, PartialEq, Debug)]
-pub enum Parar { Processo, Docker(String), Nao }
+pub enum Parar {
+    Processo, Docker(String),
+    /// Um serviço do sistema do WSL: só parar o processo faria ele voltar.
+    Unidade(String),
+    /// Um app do Windows, pelo executável: fecha inteiro, e com jeito.
+    App(String),
+    Nao,
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Servico {
@@ -34,6 +41,10 @@ pub struct Servico {
     pub banco: bool, pub parar: Parar,
 }
 impl Servico {
+    /// O que a pessoa precisa saber antes de encerrar algo que não abriu.
+    pub fn cuidado(&self) -> &'static str {
+        match (&self.parar, self.meu) { (_, true) => "", (Parar::Unidade(_), _) => "É do sistema do WSL e volta quando ele reiniciar", (Parar::App(_), _) => "O app inteiro vai fechar", _ => "Pode derrubar o que estiver aberto nele" }
+    }
     pub fn chave(&self) -> Chave { (self.lado, self.pid, self.nasceu) }
 }
 pub type Chave = (Lado, u32, u64);
@@ -94,6 +105,12 @@ fn de_ferramenta(linha: &str) -> bool {
     ["claude", "codex", "opencode"].contains(&exe) || FERRAMENTAS.iter().any(|f| l.contains(f))
 }
 
+/// O nome de uma ferramenta conhecida: quem vai encerrá-la precisa saber de quem ela é.
+fn ferramenta(linha: &str) -> Option<&'static str> {
+    let l = linha.to_lowercase();
+    [("/.claude/", "Claude Code"), ("orca", "Orca"), ("antigravity", "Antigravity"), ("/.gemini/", "Antigravity"), (".vscode", "VS Code"), ("/.cursor", "Cursor"), ("windsurf", "Windsurf"), ("/.codex/", "Codex"), ("jetbrains", "JetBrains")].into_iter().find(|f| l.contains(f.0)).map(|f| f.1)
+}
+
 // ---- WSL ----
 
 /// Roda como root, para ver também o que não é do usuário. Não muda nada.
@@ -138,7 +155,7 @@ fn interpreta_wsl(t: &str) -> Vec<Servico> {
         // Entre um principal e os ajudantes dele, vale o principal.
         let Some(&pid) = pids.iter().find(|p| ps.get(p).is_some_and(|x| !pids.contains(&x.0))) else { continue };
         let conexoes = ligadas.get(&p).copied().unwrap_or(0);
-        if let Some(s) = v.iter_mut().find(|s| s.pid == pid && s.parar == Parar::Processo || s.pid == pid && s.parar == Parar::Nao) { s.portas.push(p); s.conexoes += conexoes; continue }
+        if let Some(s) = v.iter_mut().find(|s| s.pid == pid && !matches!(s.parar, Parar::Docker(_))) { s.portas.push(p); s.conexoes += conexoes; continue }
         let (_, segundos, linha) = ps[&pid];
         let d = det.get(&pid);
         let campo = |i: usize| d.and_then(|d| d.get(i)).copied().unwrap_or("");
@@ -156,7 +173,13 @@ fn interpreta_wsl(t: &str) -> Vec<Servico> {
             // O que o sistema abre sozinho voltaria logo depois de encerrado.
             let do_sistema = campo(4).contains("/system.slice/") || campo(4).contains("/init.scope");
             s.meu = !do_sistema && !de_ferramenta(linha);
-            if do_sistema || !s.meu { s.parar = Parar::Nao }
+            if do_sistema {
+                let unidade = campo(4).trim().rsplit('/').next().unwrap_or("");
+                s.parar = if let Some(u) = unidade.strip_suffix(".service") { (s.nome, s.que) = (u.into(), String::new()); Parar::Unidade(unidade.into()) } else { Parar::Nao };
+            } else if let Some(f) = ferramenta(linha).filter(|_| !s.meu) {
+                let pasta = std::mem::replace(&mut s.nome, f.into());
+                s.que = if pasta.starts_with('.') || pasta.is_empty() { std::mem::take(&mut s.que) } else { pasta };
+            }
         }
         if s.nome.is_empty() { s.nome = std::mem::take(&mut s.que) }
         v.push(s);
@@ -258,7 +281,14 @@ fn le_windows() -> Vec<Servico> {
         let banco = BANCOS.contains(&sem.as_str());
         let compilado = ["\\target\\debug\\", "\\target\\release\\", "\\bin\\debug\\", "\\bin\\release\\"].iter().any(|p| onde.contains(p));
         let meu = (banco || compilado || RODAM.contains(&sem.as_str())) && !de_ferramenta(&format!("{sem} {linha} {onde}"));
-        let mut s = Servico { lado: Lado::Windows, pid, nasceu, portas: vec![p], nome: String::new(), que: if meu { que_e(&args) } else { String::new() }, segundos: hoje.saturating_sub(nasceu) / 10_000_000 * (nasceu > 0) as u64, conexoes: 0, rede, claude: false, meu, banco, parar: if meu { Parar::Processo } else { Parar::Nao } };
+        let mut s = Servico { lado: Lado::Windows, pid, nasceu, portas: vec![p], nome: String::new(), que: if meu { que_e(&args) } else { String::new() }, segundos: hoje.saturating_sub(nasceu) / 10_000_000 * (nasceu > 0) as u64, conexoes: 0, rede, claude: false, meu, banco, parar: match () {
+            _ if meu => Parar::Processo,
+            // O Windows não deixou nem consultar, ou é parte dele: algumas destas desligam o PC se caírem.
+            _ if nasceu == 0 || onde.is_empty() || crate::processos::do_windows(&onde) => Parar::Nao,
+            // "Todos os node.exe" incluiria os da pessoa.
+            _ if RODAM.contains(&sem.as_str()) => Parar::Processo,
+            _ => Parar::App(exe.into()),
+        } };
         if meu { s.nome = projeto("", &args).unwrap_or_default() }
         if s.nome.is_empty() { s.nome = if s.que.is_empty() { amigavel(pid, nasceu, &sem) } else { std::mem::take(&mut s.que) } }
         // Quem abriu quem abriu: até achar o Claude, ou alguém que já fechou.
@@ -283,14 +313,22 @@ pub fn le(s: &Saida) {
     std::thread::spawn(move || {
         let mut v = le_windows();
         let wsl = agora().map(|_| match le_wsl() { Some(w) => { v.extend(w); true } None => false });
+        // Nos testes há cliques simulados: só entram os exemplos, para nenhum cair num serviço de verdade.
+        if crate::som::SO.is_some() { v.retain(|s| format!("{s:?}").contains("exemplo")) }
         s.manda(Evento::Servicos(Lido { v: junta(v), wsl }));
     });
+}
+
+/// O nome do executável com as maiúsculas de verdade, como a lista de processos o mostra.
+fn pelo_nome(exe: &str) -> String {
+    crate::processos::Processos::default().le().into_iter().map(|g| g.exe).find(|e| e.eq_ignore_ascii_case(exe)).unwrap_or_else(|| exe.into())
 }
 
 /// Encerra um serviço, depois de conferir que o processo ainda é o mesmo.
 fn para(x: &Servico) -> bool {
     match (&x.parar, x.lado) {
-        (Parar::Nao, _) => false,
+        (Parar::Nao | Parar::App(_), _) => false,
+        (Parar::Unidade(u), _) => matches!(wsl_com(&["-u", "root", "--exec", "systemctl", "stop", u], b""), Some((0, _))),
         (Parar::Docker(n), _) => matches!(wsl_com(&["-u", "root", "--exec", "docker", "stop", "-t", "5", n], b""), Some((0, _))),
         (_, Lado::Wsl) => {
             let script = r#"v() { [ "$(cut -d')' -f2- /proc/$0/stat 2>/dev/null | cut -d' ' -f21)" = "$1" ]; }
@@ -306,6 +344,7 @@ v "$1" || exit 0; kill -TERM "$0"; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15;
 }
 
 pub fn encerra(s: &Saida, x: Servico) {
+    if let Parar::App(exe) = &x.parar { return crate::trabalho::encerra(s, crate::trabalho::Linha { nome: x.nome.clone(), exes: vec![pelo_nome(exe)], n: 1, mem: 0.0, cpu: 0.0, gpu: 0.0, protegido: false }) }
     let s = s.clone();
     std::thread::spawn(move || {
         let ok = para(&x);
@@ -378,7 +417,10 @@ mod testes {
         assert_eq!(r[1], ("banco-loja", "Docker, postgres:17", vec![5432], 0, false, true));
         assert_eq!((v[1].banco, &v[1].parar), (true, &Parar::Docker("banco-loja".into())));
         assert_eq!((r[2].0, v[2].pid, r[2].2.clone(), r[2].5), ("Gunicorn", 200, vec![8000], true));
-        assert!(v[3..].iter().all(|s| !s.meu && s.parar == Parar::Nao) && v.len() == 5);
+        assert!(v[3..].iter().all(|s| !s.meu) && v.len() == 5);
+        assert_eq!([&v[3].parar, &v[4].parar], [&Parar::Unidade("systemd-resolved.service".into()), &Parar::Processo]);
+        assert_eq!([v[0].cuidado(), v[3].cuidado()], ["", "É do sistema do WSL e volta quando ele reiniciar"]);
+        assert_eq!([v[3].nome.as_str(), v[4].nome.as_str()], ["systemd-resolved", "Antigravity"]);
         assert!(interpreta_wsl("").is_empty());
     }
     #[test]

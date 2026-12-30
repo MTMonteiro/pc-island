@@ -88,7 +88,8 @@ Sessões que já estavam abertas costumam pegar a mudança sozinhas; se alguma n
 ## Serviços abertos
 
 Clique na engrenagem e marque **Serviços abertos, para quem programa**. A ilha separa o que é seu do que é do Windows, de
-apps instalados e de ferramentas como editores; **Mostrar todos** exibe o resto, sem o botão de encerrar.
+apps instalados e de ferramentas como editores. **Mostrar todos** exibe o resto, que também dá para encerrar: a
+confirmação avisa o que acontece. O que é do próprio Windows, ou exige administrador, aparece sem esse botão.
 
 Só entram programas que esperam conexões em alguma porta. Um processo sem porta, como um `watch` de testes, não aparece.
 A ilha nunca liga o WSL para procurar.

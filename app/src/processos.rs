@@ -148,6 +148,8 @@ fn pasta_windows() -> String {
     std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase() + "\\"
 }
 
+pub fn do_windows(caminho: &str) -> bool { caminho.to_lowercase().starts_with(&pasta_windows()) }
+
 fn caminho_de(h: HANDLE) -> Option<String> {
     let mut b = [0u16; 1024];
     let mut n = b.len() as u32;

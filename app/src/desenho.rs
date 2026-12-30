@@ -584,15 +584,13 @@ impl App {
             if self.conf_serv == Some(s.chave()) {
                 let e = q.botao(LARG - 8.0, m, "Encerrar", true, Some(Acao::ServConfirma));
                 let e = q.botao(e, m, "Cancelar", false, Some(Acao::ServCancela));
-                q.texto(&format!("Encerrar {}?", s.nome), F::T13, ret(14.0, y, e, y + CLAUDE), AREIA, Em::Esq);
+                let c = s.cuidado();
+                q.texto(&format!("Encerrar {}?", s.nome), F::T13, if c.is_empty() { ret(14.0, y, e, y + CLAUDE) } else { ret(14.0, y + 6.0, e, y + 28.0) }, AREIA, Em::Esq);
+                q.texto(c, F::T12, ret(14.0, y + 25.0, e, y + 45.0), ROSA, Em::Esq);
                 continue;
             }
-            let mut e = LARG - 14.0;
-            if s.meu {
-                e = LARG - 8.0;
-                if s.parar != Parar::Nao { e = q.botao(e, m, "Encerrar", false, Some(Acao::ServPara(s.pid, s.lado == De::Wsl))) }
-                if !s.banco { e = q.botao(e, m, "Abrir", false, Some(Acao::ServAbre(s.portas[0]))) }
-            }
+            let mut e = if s.parar == Parar::Nao { LARG - 14.0 } else { q.botao(LARG - 8.0, m, "Encerrar", false, Some(Acao::ServPara(s.pid, s.lado == De::Wsl))) };
+            if s.meu && !s.banco { e = q.botao(e, m, "Abrir", false, Some(Acao::ServAbre(s.portas[0]))) }
             q.texto(&s.portas[0].to_string(), F::N15, ret(14.0, y + 1.0, PORTA, y + CLAUDE), if s.conexoes > 0 { ESPUMA } else { NEVOA }, Em::Esq);
             q.texto(&s.nome, F::T13, ret(PORTA, y + 6.0, e, y + 28.0), AREIA, Em::Esq);
             let lado = if s.lado == De::Wsl { "WSL" } else { "Windows" };
