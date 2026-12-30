@@ -1,0 +1,145 @@
+/// Leitura do sistema. O algoritmo de `agrega` é o mesmo da versão em Rust:
+/// tabela aberta de 1024 posições com FNV-1a sobre os bytes UTF-16 do nome.
+namespace ilha
+
+@repr(C) @derive(Copy)
+struct MemStatus {
+    len: u32 = 64u32
+    load: u32 = 0u32
+    total: u64 = 0u64
+    avail: u64 = 0u64
+    r0: u64 = 0u64
+    r1: u64 = 0u64
+    r2: u64 = 0u64
+    r3: u64 = 0u64
+    r4: u64 = 0u64
+}
+
+extern service Win {
+    fn processos(class: u32, mut buf: [u8], mut ret: u32) -> i32 = "NtQuerySystemInformation"
+    fn tempos(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes"
+    fn memoria(mut m: MemStatus) -> i32 = "GlobalMemoryStatusEx"
+    fn metrica(ix: i32) -> i32 = "GetSystemMetrics"
+    /// `memset` com tamanho zero devolve o próprio endereço: é como obter o ponteiro do buffer.
+    fn endereco(@ptr mut buf: [u8], c: i32, n: u64) -> u64 = "memset"
+}
+
+@derive(Copy)
+struct Grupo { hash: u64 = 0u64, off: u64 = 0u64, len: u64 = 0u64, mem: u64 = 0u64, n: u32 = 0u32 }
+
+struct Scan {
+    buf: Vec<u8> = []
+    base: u64 = 0u64
+    used: u64 = 0u64
+    tab: Vec<Grupo> = []
+    top: [Grupo; 5] = [Grupo {}, Grupo {}, Grupo {}, Grupo {}, Grupo {}]
+    procs: u32 = 0u32
+}
+
+fn captura(mut s: Scan) -> bool needs { Win } {
+    if s.buf.is_empty() {
+        s.buf = Vec.filled(1_048_576u64, 0u8)
+        s.tab = Vec.filled(1024u64, Grupo {})
+    }
+    while true {
+        let ret: u32 = 0u32
+        let st = Win.processos(5u32, mut s.buf, mut ret)
+        if st == -1073741820i32 {
+            let n = s.buf.len() * 2u64
+            s.buf = Vec.filled(n, 0u8)
+            continue
+        }
+        s.used = ret.to_u64()
+        s.base = Win.endereco(mut s.buf, 0i32, 0u64)
+        return st >= 0i32
+    }
+    false
+}
+
+@overflow(wrap)
+fn agrega(mut s: Scan) {
+    let b = s.buf.view_of()[0u64..s.used]
+    for i in 0u64..1024u64 { s.tab[i] = Grupo {} }
+    s.procs = 0u32
+    let base = s.base
+    let o: u64 = 0u64
+    while true {
+        let len = std.bytes.load_u32_le(b, o + 56u64).to_u64() & 0xffffu64
+        if len > 0u64 {
+            let ptr = std.bytes.load_u64_le(b, o + 64u64)
+            let off = ptr - base
+            let h: u64 = 0xcbf29ce484222325u64
+            for c in b[off..off + len] { h = (h ^ c.to_u64()) * 0x100000001b3u64 }
+            let i = h & 1023u64
+            while s.tab[i].n != 0u32 && s.tab[i].hash != h { i = (i + 1u64) & 1023u64 }
+            if s.tab[i].n == 0u32 {
+                s.tab[i].hash = h
+                s.tab[i].off = off
+                s.tab[i].len = len
+            }
+            s.tab[i].mem += std.bytes.load_u64_le(b, o + 8u64)
+            s.tab[i].n += 1u32
+            s.procs += 1u32
+        }
+        let next = std.bytes.load_u32_le(b, o).to_u64()
+        if next == 0u64 { break }
+        o += next
+    }
+    s.top = [Grupo {}, Grupo {}, Grupo {}, Grupo {}, Grupo {}]
+    for i in 0u64..1024u64 {
+        let e = s.tab[i]
+        if e.mem <= s.top[4].mem { continue }
+        let k: u64 = 4u64
+        while k > 0u64 && s.top[k - 1u64].mem < e.mem {
+            s.top[k] = s.top[k - 1u64]
+            k -= 1u64
+        }
+        s.top[k] = e
+    }
+}
+
+fn nome(s: Scan, g: Grupo) -> str {
+    let u: Vec<u16> = Vec.with_capacity(g.len / 2u64)
+    let i: u64 = 0u64
+    while i < g.len {
+        u.push(s.buf[g.off + i].to_u16() | (s.buf[g.off + i + 1u64].to_u16() << 8u16))
+        i += 2u64
+    }
+    std.sys.utf16_to_utf8(u) catch { _ => "?" }
+}
+
+/// Devolve a memória ao fechar a ilha.
+fn solta(mut s: Scan) {
+    s.buf = []
+    s.tab = []
+    s.used = 0u64
+}
+
+@derive(Copy)
+struct Totais { idle: u64 = 0u64, total: u64 = 0u64, cpu: u64 = 0u64, mem: u64 = 0u64, usado: u64 = 0u64, cheio: u64 = 0u64 }
+
+fn le(mut t: Totais) needs { Win } {
+    let i: u64 = 0u64
+    let k: u64 = 0u64
+    let u: u64 = 0u64
+    let _ = Win.tempos(mut i, mut k, mut u)
+    let total = k + u
+    if t.total != 0u64 && total > t.total {
+        let dt = total - t.total
+        let di = i - t.idle
+        t.cpu = if dt > di { (dt - di) * 100u64 / dt } else { 0u64 }
+    }
+    t.idle = i
+    t.total = total
+    let m = MemStatus {}
+    let _ = Win.memoria(mut m)
+    t.mem = m.load.to_u64()
+    t.cheio = m.total
+    t.usado = m.total - m.avail
+}
+
+/// Bytes em GB com uma casa.
+fn gb(b: u64) -> str {
+    let d = b / 107374182u64
+    "${d / 10u64}.${d % 10u64}"
+}

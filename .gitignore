@@ -1,0 +1,10 @@
+# Compilação do Rust
+target/
+
+# Binários e capturas de teste
+*.exe
+*.pdb
+*.log
+
+# Chaves (a da extensão nunca entra aqui)
+*.pem

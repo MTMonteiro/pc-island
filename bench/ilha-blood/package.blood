@@ -1,0 +1,14 @@
+Package {
+    name: "ilha"
+    version: "0.1.0"
+    entry: "ilha.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["NtQuerySystemInformation", "GetSystemTimes", "GlobalMemoryStatusEx", "GetSystemMetrics", "memset"]
+        windows: Link { libs: ["ntdll", "user32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

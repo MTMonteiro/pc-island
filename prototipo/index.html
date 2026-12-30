@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PC Island, protótipo</title>
+<style>
+:root{
+  /* Paleta de carta náutica à noite: mar, areia e o magenta que as cartas usam para avisos */
+  --fundo:#13222d; --linha:#2a3e4b; --agua:#1f566b; --superficie:#6cc3da;
+  --aviso:#8c2a60; --areia:#f1e7cf; --nevoa:#a3b5bd;
+  --num:Bahnschrift,"DIN Alternate","Barlow Semi Condensed","Arial Narrow",sans-serif;
+  --txt:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+}
+*{box-sizing:border-box;margin:0}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--superficie);outline-offset:-2px}
+body{font-family:var(--txt);background:#e9eef0;color:#1c2c36;min-height:100vh;overflow-x:hidden}
+
+/* Janela de fundo, só para avaliar a ilha em cima de algo real */
+.abas{height:42px;background:#c9d3d8;display:flex;align-items:flex-end;padding:0 10px;gap:4px}
+.aba{height:34px;width:210px;padding:9px 12px;font-size:12px;color:#40535f;white-space:nowrap;overflow:hidden;border-radius:8px 8px 0 0}
+.aba.on{background:#f6f8f9;color:#1c2c36}
+.barra{height:42px;background:#f6f8f9;border-bottom:1px solid #d6dee2;padding:7px 14px}
+.barra i{display:block;height:28px;border-radius:14px;background:#e6ecef}
+main{max-width:1040px;margin:0 auto;padding:380px 24px 40px}
+h1{font:600 30px/1.15 var(--num);margin-bottom:10px}
+main p{font-size:15px;line-height:1.55;max-width:62ch}
+.cenas{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0 14px}
+.cenas button{padding:9px 14px;border-radius:6px;border:1px solid #9fb0b9;font-size:14px}
+.cenas button:hover{border-color:#1f566b}
+.cenas button[aria-pressed=true]{background:#1f566b;border-color:#1f566b;color:#fff}
+.nota{color:#4d616c;font-size:13.5px!important;margin-top:18px}
+body.jogo{background:#0d1512;color:#dbe5df}
+body.jogo .abas,body.jogo .barra{visibility:hidden}
+body.jogo .cenas button{border-color:#53665c}
+body.jogo .nota{color:#a5b5ac}
+
+/* A área sensível vai até a borda da tela: basta jogar o mouse para cima */
+#zona{position:fixed;top:0;left:50%;transform:translateX(-50%);padding:6px 0 10px;z-index:5;transition:opacity .18s,transform .25s}
+body.jogo #zona{opacity:0;pointer-events:none;visibility:hidden;transform:translate(-50%,-20px)}
+#ilha{position:relative;width:186px;height:28px;border-radius:14px;overflow:hidden;--a:100%;background:color-mix(in srgb,var(--fundo) var(--a),transparent);color:var(--areia);
+  box-shadow:0 0 0 1px rgba(241,231,207,.14),0 6px 18px rgba(8,20,28,.28);
+  transition:background-color .2s,width .26s cubic-bezier(.2,.9,.25,1),height .26s cubic-bezier(.2,.9,.25,1),border-radius .26s}
+#ilha[data-estado=repouso]{--a:var(--ar)}
+#ilha[data-estado=aberta]{--a:var(--aa)}
+#ilha[data-estado=alerta]{border-radius:20px}
+#ilha[data-estado=aberta]{border-radius:18px}
+.vista{position:absolute;top:0;left:50%;transform:translateX(-50%);opacity:0;visibility:hidden;transition:opacity .1s,visibility 0s .1s}
+#ilha[data-estado=repouso] .repouso,#ilha[data-estado=alerta] .alerta,#ilha[data-estado=aberta] .aberta{opacity:1;visibility:visible;transition:opacity .16s .07s,visibility 0s}
+
+.repouso,.pilula{height:28px;display:flex;padding:0}
+.translucida .mini{color:var(--areia);text-shadow:0 0 3px var(--fundo),0 0 2px var(--fundo),0 1px 1px var(--fundo)}
+.mini{position:relative;width:62px;font:13px/28px var(--num);text-align:center;color:var(--nevoa)}
+.mini[data-m=wsl]{width:84px}
+.mini+.mini{border-left:1px solid var(--fundo)}
+.mini b{font-weight:600;color:var(--areia);font-variant-numeric:tabular-nums;margin-left:3px}
+.mini u{position:absolute;inset:auto 0 0;height:0;background:color-mix(in srgb,var(--agua) var(--a),transparent);transition:height .8s}
+.mini.cheio u{background:var(--aviso)}
+.mini.cheio{color:var(--areia)}
+.mini span{position:relative;top:1px}
+
+.alerta{width:356px;height:40px;display:flex;align-items:center;padding:0 6px 0 16px;font-size:13px;gap:8px;background:var(--aviso)}
+.alerta b{font:600 15px var(--num)}
+.alerta span{flex:1;white-space:nowrap}
+.alerta button{background:var(--areia);color:var(--fundo);border-radius:14px;padding:5px 13px}
+
+.aberta{width:min(468px,calc(100vw - 16px))}
+.mar{display:flex;height:104px;border-bottom:1px solid var(--linha)}
+.trecho{position:relative;flex:1;min-width:0;text-align:left;padding:10px 0 0 13px;overflow:hidden}
+.trecho+.trecho{border-left:1px solid var(--linha)}
+.trecho svg{position:absolute;inset:0;width:100%;height:100%}
+.trecho path{fill:var(--agua)}
+.trecho.cheio path{fill:var(--aviso)}
+.trecho>span{position:relative;display:block;font-size:12.5px;white-space:nowrap}
+.trecho .v{font:600 30px/1.15 var(--num);font-variant-numeric:tabular-nums;margin-top:3px}
+.trecho .v small{font-size:16px;font-weight:400;margin-left:1px}
+.trecho .d{font-size:11.5px;margin-top:5px}
+.trecho[aria-pressed=true]::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--areia)}
+
+.apps{padding:9px 0 6px}
+.apps h2{font:400 12.5px var(--txt);color:var(--nevoa);padding:0 14px 5px}
+.linha{display:flex;align-items:center;height:35px;padding:0 8px 0 14px;font-size:13.5px;gap:10px}
+.linha:hover{background:#1a2d3a}
+.linha .n{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.linha .n small{color:var(--nevoa);font-size:12px;margin-left:6px}
+.linha .q{position:relative;top:1.5px;font:600 15px var(--num);font-variant-numeric:tabular-nums}
+.acao{border-radius:6px;padding:5px 10px;font-size:12.5px;border:1px solid #48606e;white-space:nowrap}
+.acao:hover{border-color:var(--areia)}
+.acao.sim{background:var(--areia);color:var(--fundo);border-color:var(--areia);font-weight:600}
+.linha.conf{background:#1a2d3a}
+.vazio{font-size:13px;color:var(--nevoa);padding:6px 14px 12px}
+.wsl{border-top:1px solid var(--linha);padding:11px 8px 11px 14px;display:flex;align-items:center;gap:8px;font-size:13.5px}
+.wsl .n{flex:1;min-width:0}
+.wsl .n small{display:block;color:var(--nevoa);font-size:12px;margin-top:1px}
+.wsl [disabled]{opacity:.55;cursor:default}
+
+.pe{border-top:1px solid var(--linha);display:flex;justify-content:flex-end;padding:3px 8px}
+.pe button{font-size:12.5px;color:var(--nevoa);padding:5px 8px;border-radius:6px}
+.pe button:hover{color:var(--areia)}
+#editor{display:none}
+.editando>:not(#editor){display:none!important}
+.editando>#editor{display:block}
+.previa{height:64px;display:flex;align-items:center;justify-content:center;background:linear-gradient(90deg,#eef2f4 50%,#35424a 50%)}
+.pilula{border-radius:14px;overflow:hidden;--a:var(--ar);background:color-mix(in srgb,var(--fundo) var(--a),transparent)}
+#editor table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:8px}
+#editor th{font-weight:400;text-align:left;padding:0 0 0 14px;height:31px}
+#editor thead th{color:var(--nevoa);font-size:12.5px}
+#editor thead th+th,#editor td{width:92px;text-align:center;padding:0}
+#editor tbody tr:hover{background:#1a2d3a}
+#editor td label{display:grid;place-items:center;height:31px;cursor:pointer}
+#editor input{accent-color:var(--superficie);cursor:pointer}
+#editor input:disabled{cursor:default}
+#editor input[type=checkbox]{width:16px;height:16px}
+.desl{border-top:1px solid var(--linha);margin-top:8px;padding:10px 14px 6px}
+.desl p{font-size:12.5px;color:var(--nevoa);margin-bottom:4px}
+.desl label{display:flex;align-items:center;gap:12px;height:31px;font-size:13.5px}
+.desl label span{width:92px}
+.desl input{flex:1;min-width:0}
+.desl output{font:600 15px var(--num);width:42px;text-align:right}
+.fim{display:flex;justify-content:space-between;padding:6px 8px 10px 14px}
+
+@media (max-width:520px){.wsl{flex-wrap:wrap}.wsl .n{flex-basis:100%}.trecho{padding-left:8px}.trecho .v{font-size:24px}.trecho .d{font-size:10.5px}.aba:not(.on){display:none}}
+@media (prefers-reduced-motion:reduce){*,*::after{transition-duration:.01ms!important;transition-delay:0s!important}}
+</style>
+</head>
+<body>
+<div id="zona">
+  <div id="ilha" data-estado="repouso">
+    <button class="vista repouso" id="repouso" aria-label="Abrir a PC Island"></button>
+    <div class="vista alerta" id="alerta" role="status"></div>
+    <div class="vista aberta" id="aberta">
+      <div class="mar" id="mar"></div>
+      <div class="apps" id="apps"></div>
+      <div class="wsl" id="wsl"></div>
+      <div class="pe"><button data-e="abrir">Editar ilha</button></div>
+      <div id="editor"></div>
+    </div>
+  </div>
+</div>
+
+<div class="abas" aria-hidden="true"><div class="aba on">PC Island, protótipo</div><div class="aba">Documentos</div><div class="aba">E-mail</div></div>
+<div class="barra" aria-hidden="true"><i></i></div>
+
+<main>
+  <h1>Leve o mouse até o topo da tela</h1>
+  <p id="texto"></p>
+  <div class="cenas" id="cenas"></div>
+  <p class="nota">Os números são simulados e nenhum botão mexe no seu PC. Com a ilha aberta, clique em CPU, Memória ou numa das GPUs para reordenar os apps. Para mudar o que aparece e a transparência, use “Editar ilha” ou o botão direito.</p>
+</main>
+
+<script>
+const $=s=>document.querySelector(s), ilha=$('#ilha');
+const nf=(n,c=1)=>n.toLocaleString('pt-BR',{minimumFractionDigits:c,maximumFractionDigits:c});
+const TOTAL=31.4, WSL_GB=6.1;
+const CENAS={
+  normal:{nome:'Dia comum',txt:'Em repouso, a ilha mostra só três números. O nível da água sobe conforme o uso, então dá para perceber de canto de olho.',cpu:14,mem:20.2,intel:9,nv:6},
+  cheia:{nome:'Memória cheia',txt:'Quando um recurso passa do limite por alguns segundos, a ilha cresce sozinha, diz qual app é o maior responsável e depois se recolhe. O trecho continua magenta até normalizar.',cpu:31,mem:30.6,intel:12,nv:8},
+  jogo:{nome:'Jogo em tela cheia',txt:'Ela some e reduz as leituras ao mínimo. Volta quando você sai da tela cheia.',cpu:44,mem:22,intel:3,nv:91}
+};
+const REC={cpu:['CPU','Usando mais CPU'],mem:['Memória','Usando mais memória'],intel:['Intel Arc','Usando mais a Intel Arc'],nv:['RTX 5070 Ti','Usando mais a RTX 5070 Ti']};
+const APPS0=[
+  {id:'chrome',n:'Chrome',p:83,mem:6.4,cpu:5.2,intel:4,nv:2},
+  {id:'orca',n:'Orca',p:7,mem:1.0,cpu:1.6,intel:1,nv:1},
+  {id:'anti',n:'Antigravity',p:8,mem:.9,cpu:2.1,intel:1,nv:0},
+  {id:'lol',n:'League of Legends',p:6,mem:.8,cpu:.9,intel:0,nv:2},
+  {id:'over',n:'Overwolf',p:8,mem:.7,cpu:.7,intel:1,nv:1},
+  {id:'steam',n:'Steam',p:7,mem:.6,cpu:.3,intel:0,nv:0}
+];
+let cena='normal',rec='mem',apps,conf=null,wsl='on',wslMem,msg='',livre=0,estado='repouso',tFecha,tAbre,tAlerta,hist={};
+
+// Preferências: r = em repouso, a = aberta, tr/ta = transparência de cada estado
+const PADRAO={r:['cpu','mem','nv'],a:['cpu','mem','intel','nv','apps','wsl'],tr:0,ta:0};
+const ITENS={cpu:['CPU','CPU'],mem:['Memória','Mem'],intel:['Intel Arc','Arc'],nv:['RTX 5070 Ti','RTX'],apps:['Apps mais pesados'],wsl:['WSL','WSL']};
+let cfg={...PADRAO},editando=false;
+try{cfg={...PADRAO,...JSON.parse(localStorage.getItem('pc-island')||'{}')}}catch{}
+const larg=()=>cfg.r.length*62+(cfg.r.includes('wsl')?22:0);
+function aplica(){
+  try{localStorage.setItem('pc-island',JSON.stringify(cfg))}catch{}
+  document.body.style.setProperty('--ar',100-cfg.tr+'%');document.body.style.setProperty('--aa',100-cfg.ta+'%');
+  document.body.classList.toggle('translucida',cfg.tr>0);
+  if(!cfg.a.includes(rec))rec=Object.keys(REC).find(k=>cfg.a.includes(k))||'mem';
+  monta();
+  if(estado==='repouso')ilha.style.width=larg()+'px';
+}
+function montaEditor(){
+  const caixa=(k,g)=>ITENS[k][1]||g==='a'?`<td><label><input type="checkbox" data-g="${g}" data-i="${k}" aria-label="${ITENS[k][0]}, ${g==='r'?'em repouso':'aberta'}"></label></td>`:'<td></td>';
+  const desl=(k,n)=>`<label><span>${n}</span><input type="range" min="0" max="60" step="5" data-t="${k}"><output></output></label>`;
+  $('#editor').innerHTML=`<div class="previa" aria-hidden="true"><div class="pilula"></div></div>
+    <table><thead><tr><th>Mostrar</th><th>Em repouso</th><th>Aberta</th></tr></thead><tbody>${Object.keys(ITENS).map(k=>`<tr><th scope="row">${ITENS[k][0]}</th>${caixa(k,'r')}${caixa(k,'a')}</tr>`).join('')}</tbody></table>
+    <div class="desl"><p>Transparência</p>${desl('tr','Em repouso')}${desl('ta','Aberta')}</div>
+    <div class="fim"><button class="acao" data-e="padrao">Restaurar padrão</button><button class="acao sim" data-e="fechar">Pronto</button></div>`;
+  sincEditor();
+}
+function sincEditor(){
+  // cada estado precisa de pelo menos um item, então o último marcado fica travado
+  document.querySelectorAll('#editor [data-i]').forEach(c=>{const l=cfg[c.dataset.g];c.checked=l.includes(c.dataset.i);c.disabled=c.checked&&l.length===1;c.title=c.disabled?'Deixe pelo menos um item':''});
+  document.querySelectorAll('#editor [data-t]').forEach(i=>{i.value=cfg[i.dataset.t];i.nextElementSibling.textContent=i.value+'%'});
+}
+function edita(v){editando=v;$('#aberta').classList.toggle('editando',v);if(v){conf=null;sincEditor()}mede()}
+
+const mem=()=>Math.max(5,CENAS[cena].mem-livre);
+const alvo=k=>k==='mem'?mem()/TOTAL*100:CENAS[cena][k];
+const val=k=>Math.round(hist[k].at(-1));
+const cheio=k=>val(k)>=90;
+
+function setCena(c){
+  cena=c;livre=0;conf=null;wsl='on';wslMem=WSL_GB;msg='';rec='mem';
+  apps=APPS0.map(a=>({...a}));if(c==='cheia')apps[0].mem=12.1;
+  for(const k in REC)hist[k]=Array.from({length:40},(_,i)=>mover(k,i));
+  document.body.classList.toggle('jogo',c==='jogo');
+  $('#texto').textContent=CENAS[c].txt;$('h1').textContent=c==='jogo'?'Durante o jogo, a ilha sai da frente':'Leve o mouse até o topo da tela';
+  $('#cenas').innerHTML=Object.entries(CENAS).map(([k,v])=>`<button data-c="${k}" aria-pressed="${k===c}">${v.nome}</button>`).join('');
+  clearTimeout(tAlerta);aplica();ir('repouso');
+  if(c==='cheia')tAlerta=setTimeout(()=>{if(estado==='repouso'){ir('alerta');tAlerta=setTimeout(()=>estado==='alerta'&&ir('repouso'),6000)}},700);
+}
+const mover=(k,i)=>{const a=alvo(k),r=k==='mem'?.5:Math.min(3,a*.25);return Math.max(1,Math.min(99,a+(Math.random()-.5)*r*2+Math.sin(i/4)*r*1.2))};
+
+function monta(){
+  const pil=Object.keys(ITENS).filter(k=>cfg.r.includes(k)).map(k=>`<span class="mini" data-m="${k}"><u></u><span>${ITENS[k][1]}<b></b></span></span>`).join('');
+  $('#repouso').innerHTML=$('.pilula').innerHTML=pil;
+  $('#mar').style.display=Object.keys(REC).some(k=>cfg.a.includes(k))?'':'none';
+  $('#apps').style.display=cfg.a.includes('apps')?'':'none';$('#wsl').style.display=cfg.a.includes('wsl')?'':'none';
+  $('#mar').innerHTML=Object.entries(REC).filter(([k])=>cfg.a.includes(k)).map(([k,r])=>`<button class="trecho" data-r="${k}" aria-pressed="${k===rec}"><svg viewBox="0 0 39 100" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span>${r[0]}</span><span class="v"></span><span class="d"></span></button>`).join('');
+  montaApps();montaWsl();pinta();
+}
+function montaApps(){
+  const l=apps.filter(a=>a[rec]>0).sort((a,b)=>b[rec]-a[rec]).slice(0,5);
+  $('#apps').innerHTML=`<h2 aria-live="polite">${msg||REC[rec][1]}</h2>`+(l.map(a=>conf===a.id
+    ?`<div class="linha conf"><span class="n">Encerrar ${a.n}?<small>O que não foi salvo se perde</small></span><button class="acao" data-x="nao">Cancelar</button><button class="acao sim" data-x="${a.id}">Encerrar</button></div>`
+    :`<div class="linha"><span class="n">${a.n}<small>${a.p} processos</small></span><span class="q">${rec==='mem'?nf(a.mem)+' GB':nf(a[rec],rec==='cpu'?1:0)+'%'}</span><button class="acao" data-k="${a.id}" aria-label="Encerrar ${a.n}">Encerrar</button></div>`).join('')
+    ||'<div class="vazio">Nenhum app usando este recurso agora.</div>');
+  mede();
+}
+function montaWsl(){
+  const w=$('#wsl');
+  if(conf==='wsl')w.innerHTML='<span class="n">Parar o WSL?<small>Fecha tudo que roda nele, até o Claude Code</small></span><button class="acao" data-w="nao">Cancelar</button><button class="acao sim" data-w="parar">Parar</button>';
+  else if(wsl==='on')w.innerHTML=`<span class="n">WSL ligado<small>Ubuntu, ${nf(wslMem)} GB de memória</small></span>${wslMem>4?'<button class="acao" data-w="liberar">Liberar cache</button>':''}<button class="acao" data-w="conf">Parar</button>`;
+  else if(wsl==='off')w.innerHTML='<span class="n">WSL parado<small>Ubuntu, sem usar memória</small></span><button class="acao" data-w="iniciar">Iniciar</button>';
+  else w.innerHTML=`<span class="n">${wsl==='indo'?'Parando o WSL…':'Iniciando o WSL…'}<small>Ubuntu</small></span><button class="acao" disabled>Aguarde</button>`;
+  mede();
+}
+function pinta(){
+  document.querySelectorAll('.mini').forEach(m=>{const k=m.dataset.m,w=k==='wsl',on=wsl==='on',v=w?(on?wslMem/TOTAL*100:0):val(k);
+    m.querySelector('b').textContent=w?(on?nf(wslMem)+' GB':'off'):v;m.querySelector('u').style.height=v+'%';m.classList.toggle('cheio',!w&&v>=90)});
+  const det={cpu:nf(2.1+val('cpu')/40)+' GHz',mem:`${nf(mem())} de ${nf(TOTAL)} GB`,intel:'1,1 GB em uso',nv:'1,9 de 12 GB'};
+  document.querySelectorAll('.trecho').forEach(t=>{const k=t.dataset.r;
+    t.querySelector('path').setAttribute('d','M-1 101 L-1 '+(100-hist[k][0])+hist[k].map((y,i)=>` L${i} ${(100-y).toFixed(1)}`).join('')+` L41 ${100-hist[k].at(-1)} L41 101Z`);
+    t.querySelector('.v').innerHTML=val(k)+'<small>%</small>';t.querySelector('.d').textContent=det[k];
+    t.classList.toggle('cheio',cheio(k))});
+  const top=[...apps].sort((a,b)=>b.mem-a.mem)[0];
+  if(estado!=='alerta')$('#alerta').innerHTML=`<span><b>Memória em ${val('mem')}%</b>&nbsp; ${top?`${top.n} usa ${nf(top.mem)} GB`:''}</span><button data-ver>Ver</button>`;
+}
+function mede(){if(estado==='aberta'){ilha.style.width=$('#aberta').offsetWidth+'px';ilha.style.height=$('#aberta').offsetHeight+'px'}}
+function ir(e){
+  if(e!=='aberta'&&editando)edita(false);
+  if(e!=='aberta'&&conf){conf=null;montaApps();montaWsl()}
+  estado=e;ilha.dataset.estado=e;
+  if(e==='aberta')mede();else{ilha.style.width=(e==='alerta'?356:larg())+'px';ilha.style.height=(e==='alerta'?40:28)+'px'}
+}
+const depois=(ms,f)=>{const c=cena;setTimeout(()=>c===cena&&f(),ms)};
+const diz=t=>{msg=t;montaApps();depois(4000,()=>{if(msg===t){msg='';montaApps()}})};
+
+$('#zona').addEventListener('pointerenter',e=>{if(e.pointerType==='touch')return;clearTimeout(tFecha);tAbre=setTimeout(()=>ir('aberta'),110)});
+$('#zona').addEventListener('pointerleave',e=>{if(e.pointerType==='touch')return;clearTimeout(tAbre);tFecha=setTimeout(()=>estado==='aberta'&&!editando&&ir('repouso'),280)});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&editando){edita(false);$('[data-e=abrir]').focus()}else if(e.key==='Escape'&&estado!=='repouso'){ir('repouso');$('#repouso').focus()}});
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button');
+  if(!b){if(!e.target.closest('#zona')&&estado==='aberta')ir('repouso');return}
+  const d=b.dataset;
+  if(d.c)return setCena(d.c);
+  if(b.id==='repouso'||'ver' in d){ir('aberta');$('#aberta button').focus({preventScroll:true});return}
+  if(d.e){if(d.e==='padrao'){cfg={...PADRAO};aplica();sincEditor()}else{edita(d.e==='abrir');$(editando?'#editor input':'[data-e=abrir]').focus()}return}
+  if(d.r){rec=d.r;conf=null;msg='';document.querySelectorAll('.trecho').forEach(t=>t.setAttribute('aria-pressed',t===b));montaApps();montaWsl();return}
+  if(d.k){conf=d.k;montaApps();montaWsl();$('[data-x=nao]').focus();return}
+  if(d.x){const a=apps.find(a=>a.id===d.x);conf=null;
+    if(a){apps=apps.filter(x=>x!==a);livre+=a.mem;diz(`${a.n} encerrado, ${nf(a.mem)} GB de volta`)}else montaApps();return}
+  if(d.w){
+    if(d.w==='conf'){conf='wsl';montaApps();montaWsl();$('[data-w=nao]').focus()}
+    if(d.w==='nao'){conf=null;montaWsl()}
+    if(d.w==='liberar'){const q=wslMem-3.2;livre+=q;wslMem=3.2;montaWsl();diz(`Cache do WSL liberado, ${nf(q)} GB de volta`)}
+    if(d.w==='parar'){conf=null;wsl='indo';montaWsl();depois(1400,()=>{wsl='off';livre+=wslMem;montaWsl();diz(`WSL parado, ${nf(wslMem)} GB de volta`)})}
+    if(d.w==='iniciar'){wsl='vindo';montaWsl();depois(1600,()=>{wsl='on';wslMem=1.4;livre-=wslMem;montaWsl()})}
+  }
+});
+ilha.addEventListener('contextmenu',e=>{e.preventDefault();clearTimeout(tAbre);ir('aberta');edita(true)});
+$('#editor').addEventListener('input',e=>{const {g,i,t}=e.target.dataset;
+  if(t)cfg={...cfg,[t]:+e.target.value};
+  else cfg={...cfg,[g]:Object.keys(ITENS).filter(k=>k===i?e.target.checked:cfg[g].includes(k))};
+  aplica();sincEditor()});
+let n=40;setInterval(()=>{n++;for(const k in hist){hist[k].push(mover(k,n));hist[k].shift()}pinta()},1000);
+addEventListener('resize',mede);
+montaEditor();
+setCena('normal');
+</script>
+</body>
+</html>

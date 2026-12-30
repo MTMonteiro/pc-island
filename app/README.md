@@ -1,0 +1,66 @@
+# PC Island
+
+Ilha no topo da tela do Windows com o uso do PC, em Rust com as APIs nativas (Win32 e Direct2D por software).
+
+## Usar em outro PC
+
+Basta o `pc-island.exe`, em qualquer pasta: ele não precisa de instalador nem de administrador (Windows 10 ou 11, 64 bits).
+O volume por aba depende da extensão; a própria ilha ensina a instalar, em Som > Instalar extensão ou na engrenagem.
+
+## Compilar
+
+Copie esta pasta, com a `.cargo`, para o disco do Windows e rode, no Windows:
+
+    cargo build --release
+
+O executável sai em `target\release\pc-island.exe`. Rode sempre a partir do disco do Windows: se ele estiver
+dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
+
+## Onde está cada coisa
+
+| Arquivo | O que faz |
+|---|---|
+| `src/main.rs` | Janela, mouse, animação e estados |
+| `src/desenho.rs` | Tudo que aparece na tela e as zonas clicáveis |
+| `src/leitura.rs` | CPU, memória e GPUs (roda sempre) |
+| `src/processos.rs` | Lista de processos (só com a ilha aberta ou num alerta) |
+| `src/trabalho.rs` | Encerrar apps e ações do WSL, fora da interface |
+| `src/config.rs` | Preferências em `%APPDATA%\pc-island\config.txt` |
+| `src/som.rs` | Volume geral, por app e dispositivos padrão (só com a tela Som aberta) |
+| `src/abas.rs` | Volume por aba: ponte entre a extensão do navegador e a ilha |
+| `extensao/` | A extensão. Vai embutida no executável, que a grava em `%LOCALAPPDATA%\PC Island\extensao` |
+| `src/tema.rs` | Temas e cor de destaque, com teste de contraste em todas as combinações |
+| `src/midia.rs` | O que está tocando, pelos controles de mídia do Windows |
+| `src/sensores.rs` | Microfone e câmera em uso, internet e bateria |
+| `src/atalhos.rs` | Atalhos de teclado globais |
+| `src/foco.rs` | Pomodoro e lembretes: só as contas de tempo |
+| `src/posicao.rs` | Lugar da ilha, arrasto e encaixe nas bordas (com testes: `cargo test`) |
+| `src/inicio.rs` | Iniciar com o Windows (chave Run do usuário) |
+| `testes/` | Roteiro de cliques, teste do mouse e medição |
+
+`esconder_na_captura=0` mostra a ilha em compartilhamentos e capturas de tela (o `--fixa` dos testes também).
+`abas_descansam_sozinhas=1` descansa as abas quando a memória passa de `limite_alerta`.
+`abas_paradas_min` define depois de quantos minutos uma aba parada pode descansar (padrão: 60).
+`limite_alerta` no arquivo de preferências define a partir de quantos % a ilha avisa (padrão: 90).
+
+Nos testes, compile com `PC_ISLAND_WSL_TESTE=<programa>` para trocar o `wsl.exe` por um programa inofensivo.
+`--fixa` impede a ilha de fechar quando o mouse sai.
+
+`PC_ISLAND_SOM_TESTE=<app>` faz a tela Som enxergar só um app e não mexer nos dispositivos. Use sempre que testar com
+cliques simulados, para não alterar o som de quem está usando o PC. `cargo test -- --ignored` roda os testes que mudam
+o som por um instante e devolvem.
+
+## Volume por aba
+
+A extensão pede acesso a todos os sites porque o volume é ajustado nos vídeos e áudios da própria página. Ela só
+conversa com a ilha, por um canal local. Nas páginas de chamada (lista em `content_scripts`) o Web Audio
+também é controlado; nos outros sites, som gerado sem `<audio>` ou `<video>` (alguns jogos) só pode ser silenciado.
+
+## Acrescentar uma tela
+
+As abas do topo vêm da lista `TELAS`, em `src/main.rs`. Para uma tela nova: crie uma `Vista`, diga a altura dela em
+`tam` e desenhe-a em `src/desenho.rs`, e acrescente uma linha na lista. A troca pelo mouse já vem junto.
+
+## Acrescentar um tema
+
+Uma linha em `TEMAS`, em `src/tema.rs`. `cargo test` recusa se algum texto ficar difícil de ler, com qualquer destaque.

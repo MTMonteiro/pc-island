@@ -1,0 +1,151 @@
+/// Ilha mínima para o comparativo. `--aberta` abre expandida, `--uma` sai após o primeiro
+/// quadro (mede a abertura) e `--scan N` mede só a leitura dos processos.
+namespace ilha
+
+@derive(Copy, Eq) enum Msg { Tique, Abre, Fecha }
+
+struct Linha { nome: str, mem: str }
+
+struct Estado {
+    aberta: bool = false
+    fixa: bool = false
+    tot: Totais = Totais {}
+    scan: Scan = Scan {}
+    linhas: Vec<Linha> = []
+    tela: f32 = 0.0
+}
+
+const NUM: u8 = 16u8
+
+fn tique(mut e: Estado) needs { Win } {
+    le(mut e.tot)
+    if e.aberta && captura(mut e.scan) {
+        agrega(mut e.scan)
+        e.linhas.clear()
+        for i in 0u64..5u64 {
+            let g = e.scan.top[i]
+            let n = nome(e.scan, g)
+            e.linhas.push(Linha { nome: "${n}  (${g.n})", mem: "${gb(g.mem)} GB" })
+        }
+    }
+}
+
+fn casca(e: Estado, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let w: f32 = if e.aberta { 468.0 } else { 124.0 }
+    let h: f32 = if e.aberta { 300.0 } else { 28.0 }
+    sh.window_with(ui.app.MAIN, "PC Island Blood", ui.app.WindowSpec {
+        kind: .OverlayHud { size: ui.Size { w, h }, origin: .Some(ui.app.Point.new((e.tela - w) / 2.0, 6.0)), level: ui.WindowLevel.Status }
+    })
+    sh.every("t", std.time.millis(if e.aberta { 1000i64 } else { 2000i64 }), .Tique)
+}
+
+fn celula(mut v: ui.View<Msg>, key: str, w: f32, h: f32, pct: u64, body: |mut ui.View<Msg>| -> ()) {
+    let agua = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1f566bu32, 1.0)) })
+    let cheio = h * pct.to_f32() / 100.0
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.col("a", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("s", .Fill, .Fixed(h - cheio))
+            v.rect("n", ui.Box { h: .Fixed(cheio), style: agua })
+        }
+        body(mut v)
+    }
+}
+
+fn draw(e: Estado, mut v: ui.View<Msg>) {
+    let areia = ui.Color.from_rgb(0xf1e7cfu32, 1.0)
+    let raio: f32 = if e.aberta { 18.0 } else { 14.0 }
+    let fundo = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x13222du32, 1.0)), radius: raio, clip_children: true })
+    let num = v.style(ui.Style { color: .Some(areia), font: ui.Font.sized(13.0, NUM) })
+    let grande = v.style(ui.Style { color: .Some(areia), font: ui.Font.sized(30.0, NUM) })
+    let txt = v.style(ui.Style { color: .Some(areia), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    let fraco = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xa3b5bdu32, 1.0)), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    v.col("raiz", ui.Box { h: .Fill, style: fundo }) { mut v =>
+        if !e.aberta {
+            v.row("r", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                celula(mut v, "c", 48.0, 28.0, e.tot.cpu) { mut v =>
+                    v.col("t", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => v.text("x", "CPU ${e.tot.cpu}", num) }
+                }
+                celula(mut v, "m", 48.0, 28.0, e.tot.mem) { mut v =>
+                    v.col("t", ui.Box { pad: ui.Insets.xy(2.0, 6.0) }) { mut v => v.text("x", "Mem ${e.tot.mem}", num) }
+                }
+            }
+        } else {
+            v.row("topo", ui.Box { h: .Fixed(104.0), pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                celula(mut v, "c", 216.0, 104.0, e.tot.cpu) { mut v =>
+                    v.col("t", ui.Box { pad: ui.Insets.xy(2.0, 14.0) }) { mut v =>
+                        v.text("a", "CPU", txt)
+                        v.text("b", "${e.tot.cpu}%", grande)
+                    }
+                }
+                celula(mut v, "m", 216.0, 104.0, e.tot.mem) { mut v =>
+                    v.col("t", ui.Box { pad: ui.Insets.xy(6.0, 14.0) }) { mut v =>
+                        v.text("a", "Memória", txt)
+                        v.text("b", "${e.tot.mem}%", grande)
+                        v.text("d", "${gb(e.tot.usado)} de ${gb(e.tot.cheio)} GB", txt)
+                    }
+                }
+            }
+            v.col("apps", ui.Box { pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                for i in 0u64..e.linhas.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed(35.0) }) { mut v =>
+                        v.text("n", e.linhas[i].nome, if i == 0u64 { txt } else { fraco })
+                        v.space()
+                        v.text("q", e.linhas[i].mem, num)
+                    }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev => match ev.kind {
+        .Move => if e.aberta { .Pass } else { .Send(.Abre) }
+        .Leave => if e.aberta && !e.fixa { .Send(.Fecha) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+fn mede_scan(n: u64) needs { Win, std.sys.Stdio } {
+    let s = Scan {}
+    let _ = captura(mut s)
+    let t0 = std.perf.now_ns()
+    for _i in 0u64..20u64 { let _ = captura(mut s) }
+    let sys = (std.perf.now_ns() - t0) / 20u64
+    let t1 = std.perf.now_ns()
+    let x: u64 = 0u64
+    for _i in 0u64..n {
+        agrega(mut s)
+        x += s.top[0].mem & 0xffffffu64
+    }
+    let ag = (std.perf.now_ns() - t1) / n
+    std.sys.Stdio.write_out("sys_ns=$sys agrega_ns=$ag procs=${s.procs} bytes=${s.used} top=${nome(s, s.top[0])} x=$x\n") catch { _ => {} }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { provide { Win } {
+        let args = std.os.args()
+        if args.len() > 1u64 && args[0] == "--scan" {
+            mede_scan(std.num.parse_u64(args[1]) catch { _ => 2000u64 })
+            return 0u8
+        }
+        let e = Estado { fixa: args.contains("--aberta") }
+        e.aberta = e.fixa
+        tique(mut e)
+        provide { ui.WindowHost } {
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            e.tela = Win.metrica(0i32).to_f32()
+            r.font(NUM, "Bahnschrift")
+            let uma = args.contains("--uma")
+            while r.next(mut e, casca, { _id, s, mut v => draw(s, mut v) }, { mut s, move m, mut _c =>
+                match m {
+                    .Tique => tique(mut s)
+                    .Abre => { s.aberta = true; tique(mut s) }
+                    .Fecha => { s.aberta = false; solta(mut s.scan); tique(mut s) }
+                }
+            }) {
+                if !r.is_open(ui.app.MAIN) { return 2u8 }
+                if uma { break }
+            }
+        }
+        0u8
+    } }
+}
