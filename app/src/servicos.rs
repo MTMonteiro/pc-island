@@ -1,7 +1,7 @@
 //! Serviços abertos: programas que esperam conexões, no Windows e no WSL. Serve para achar o servidor que alguém, ou uma
 //! IA, deixou ligado. As linhas de comando são lidas só para dar um nome; nunca aparecem nem são guardadas.
 use crate::processos::caminho;
-use crate::trabalho::{agora, wsl_com, Evento, Saida};
+use crate::trabalho::{agora, wsl_ate, wsl_com, Evento, Saida};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -83,12 +83,29 @@ fn palavras(s: &str) -> Vec<String> {
     v
 }
 
+/// Testes e compiladores: gastam o processador, e só o pacote ou o título deles diz o nome.
+const OBRAS: [(&str, &str); 9] = [("jest", "Jest"), ("jest-worker", "Jest"), ("vitest", "Vitest"), ("playwright", "Playwright"), ("playwright-core", "Playwright"), ("@playwright", "Playwright"), ("tsc", "TypeScript"), ("esbuild", "esbuild"), ("pytest", "pytest")];
+
+fn obra(args: &[String]) -> Option<&'static str> {
+    // O Gradle é um programa em Java, com o nome dele depois de muitas opções.
+    if args.iter().any(|a| a.starts_with("org.gradle.")) { return Some("Gradle") }
+    args.iter().take(8).find_map(|a| {
+        // "node (vitest 2)" é como os ajudantes do Vitest se apresentam.
+        let (b, pacote) = (sem_ext(base(a)).trim_matches(['(', ')']).to_lowercase(), a.replace('\\', "/"));
+        let pacote = pacote.rsplit_once("node_modules/").and_then(|p| p.1.split('/').next());
+        if b == "gradle" || b == "gradlew" { return Some("Gradle") }
+        OBRAS.iter().find(|o| o.0 == b || pacote == Some(o.0)).map(|o| o.1)
+    })
+}
+
 /// O que o programa é: "Vite", "Django", ou o nome do arquivo que ele roda.
 fn que_e(args: &[String]) -> String {
     for a in args.iter().take(8) { let b = sem_ext(base(a)).to_lowercase(); if let Some(k) = CONHECIDOS.iter().find(|k| k.0 == b) { return k.1.into() } }
+    if let Some(o) = obra(args) { return o.into() }
     let exe = sem_ext(args.first().map_or("", |a| base(a)));
     if RODAM.contains(&exe.to_lowercase().trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) || RODAM.contains(&exe.to_lowercase().as_str()) {
-        if let Some(s) = args.iter().skip(1).find(|a| !a.starts_with('-')) { return base(s).into() }
+        // Depois de "-c" ou "-e" vem um pedaço de código, e não o nome de um arquivo.
+        if let Some(s) = args.iter().skip(1).take_while(|a| !["-c", "-e", "-p", "-r", "--eval", "--print"].contains(&a.as_str())).find(|a| !a.starts_with('-')) { return base(s).into() }
     }
     exe.into()
 }
@@ -97,7 +114,9 @@ fn que_e(args: &[String]) -> String {
 fn projeto(pasta: &str, args: &[String]) -> Option<String> {
     // A pasta pessoal e as da raiz não dizem de que projeto se trata.
     let pessoal = |p: &str| p == "/root" || (p.starts_with("/home/") || p.to_lowercase().get(1..9) == Some(":\\users\\")) && p.matches(['/', '\\']).count() == 2;
-    let serve = |p: &str| { let p = p.trim_end_matches(['/', '\\']); (p.matches(['/', '\\']).count() > 1 && !pessoal(p)).then(|| base(p).to_string()) };
+    // As mesmas, do Windows, vistas de dentro do WSL.
+    let de_la = |p: &str| matches!(p.to_lowercase().split('/').collect::<Vec<_>>()[..], ["", "mnt", d] | ["", "mnt", d, "users"] | ["", "mnt", d, "users", _] if d.len() == 1);
+    let serve = |p: &str| { let p = p.trim_end_matches(['/', '\\']); (p.matches(['/', '\\']).count() > 1 && !pessoal(p) && !de_la(p)).then(|| base(p).to_string()) };
     if let Some(p) = serve(pasta) { return Some(p) }
     let do_sistema = |a: &str| { let a = a.to_lowercase(); ["/usr/", "/opt/", "/snap/", "/bin/"].iter().any(|s| a.starts_with(s)) || ["\\program files", "/.nvm/", "/site-packages/", "\\site-packages\\", "\\windows\\"].iter().any(|s| a.contains(s)) };
     args.iter().skip(1).filter(|a| (a.starts_with('/') || a.get(1..3) == Some(":\\")) && !do_sistema(a)).find_map(|a| {
@@ -201,6 +220,57 @@ fn interpreta_wsl(t: &str) -> Vec<Servico> {
 fn le_wsl() -> Option<Vec<Servico>> {
     let (cod, saida) = wsl_com(&["-u", "root", "--exec", "sh", "-c", SCRIPT], b"")?;
     (cod == 0).then(|| interpreta_wsl(&String::from_utf8_lossy(&saida)))
+}
+
+/// O que gastou processador no WSL: duas leituras de todos os programas, com um tempo no meio (o argumento, em segundos).
+/// A primeira linha é o total; as outras, cada programa: gasto, raiz do projeto, pasta, projeto do Docker e linha de comando.
+/// Uma cópia de trabalho do Git conta para o projeto de onde ela saiu. Também roda como root, e não muda nada.
+const PESO: &str = r#"export LC_ALL=C; le() { cat /proc/[0-9]*/stat 2>/dev/null; }
+a=$(le); sleep "$0"; printf '%s\n--\n%s\n' "$a" "$(le)" | awk '/^--$/{n=1;next}{p=$1;sub(/^.*\) /,"");k=p" "$20;c=$12+$13;if(!n)a[k]=c;else if(c>a[k]){v[p]=c-a[k];t+=v[p]}}END{print t+0,"total";for(p in v)print v[p],p}' | sort -rn | head -n 25 | while read -r n p; do
+[ "$p" = total ] && { echo "$n"; continue; }
+d=$(readlink "/proc/$p/cwd"); case $d in /*) d=${d% (deleted)};; *) d=;; esac
+r=$d; while [ -n "$r" ] && [ ! -e "$r/.git" ]; do r=${r%/*}; done
+[ -n "$r" ] && [ -f "$r/.git" ] && read -r _ g <"$r/.git" && case $g in /*/.git/worktrees/*) r=${g%%/.git/worktrees/*};; esac
+i=$(tr '\n' ' ' 2>/dev/null <"/proc/$p/cgroup"); x=; case $i in *docker[-/]*) i=${i##*docker[-/]}; i=${i%%[!0-9a-f]*}
+x=$(grep -oE '"com.docker.compose.project":"[^"]*"|"Name":"/[^"]*"' "/var/lib/docker/containers/$i/config.v2.json" 2>/dev/null | sort -r | head -n 1 | cut -d'"' -f4);; esac
+printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$r" "$d" "$x" "$(tr '\0\n\t' '   ' 2>/dev/null <"/proc/$p/cmdline" | cut -c1-2000)"
+done; exit 0"#;
+
+/// De quem é um programa: do projeto da pasta dele ou, sem projeto, o que ele é.
+fn dono(raiz: &str, pasta: &str, linha: &str) -> String {
+    // As pastas do sistema, as temporárias e as escondidas não são projeto de ninguém. As de pacotes ficam dentro do projeto.
+    let serve = |p: &&str| { let p = p.split("/node_modules/").next().unwrap_or("").split("/.venv/").next().unwrap_or(""); !p.contains("/.") && !["/tmp/", "/usr/", "/run/", "/proc/", "/var/lib/"].iter().any(|s| format!("{p}/").starts_with(s)) };
+    let do_windows = |p: &str| { let p = p.to_lowercase(); p.starts_with("/mnt/") && p.split('/').nth(3).is_some_and(|d| d == "windows" || d.starts_with("program files")) };
+    let serve = |p: &&str| serve(p) && !do_windows(p);
+    let args: Vec<String> = linha.split_whitespace().map(String::from).collect();
+    let uteis: Vec<String> = args.iter().enumerate().filter(|(i, a)| *i == 0 || serve(&a.as_str())).map(|a| a.1.clone()).collect();
+    [raiz, pasta].iter().filter(|p| serve(p)).find_map(|p| projeto(p, &[])).or_else(|| projeto("", &uteis)).or_else(|| ferramenta(linha).map(String::from)).unwrap_or_else(|| que_e(&args))
+}
+
+/// Os dois projetos que mais gastaram, e quanto cada um foi do total (%). Vazio quando nenhum se destacou.
+fn interpreta_peso(t: &str) -> Vec<(String, f32)> {
+    let mut l = t.lines();
+    let Some(total) = l.next().and_then(|n| n.trim().parse::<f32>().ok()).filter(|n| *n > 0.0) else { return Vec::new() };
+    let mut v: Vec<(String, f32)> = Vec::new();
+    for l in l {
+        let c: Vec<&str> = l.splitn(5, '\t').collect();
+        let &[n, raiz, pasta, docker, linha] = c.as_slice() else { continue };
+        let nome = if docker.is_empty() { dono(raiz, pasta, linha) } else { docker.trim_start_matches('/').into() };
+        let Some(n) = n.parse::<f32>().ok().filter(|_| !nome.is_empty()) else { continue };
+        let parte = n / total * 100.0;
+        match v.iter_mut().find(|x| x.0 == nome) { Some(x) => x.1 += parte, None => v.push((nome, parte)) }
+    }
+    v.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let maior = v.first().map_or(0.0, |x| x.1);
+    v.retain(|x| maior >= 20.0 && x.1 * 2.0 >= maior);
+    v.truncate(2);
+    v
+}
+
+/// Demora o tempo entre as leituras e um pouco mais. Só com o WSL já ligado.
+pub fn projetos(entre: &str, prazo: Duration) -> Option<Vec<(String, f32)>> {
+    let (cod, saida) = wsl_ate(&["-u", "root", "--exec", "sh", "-c", PESO, entre], b"", prazo)?;
+    (cod == 0).then(|| interpreta_peso(&String::from_utf8_lossy(&saida)))
 }
 
 // ---- Windows ----
@@ -411,6 +481,59 @@ mod testes {
         assert_eq!(projeto("", &a("node \"C:\\meus projetos\\api\\server.js\"")), Some("api".into()));
         assert_eq!(projeto("", &a("node /home/x/p/api/dist/src/main.js")), Some("api".into()));
         for l in ["node server.js", "python3 /usr/bin/gunicorn app:app", "node /main.js"] { assert_eq!(projeto("", &a(l)), None, "{l}") }
+    }
+    #[test]
+    fn da_nome_a_testes_e_compiladores() {
+        for (l, q) in [
+            ("node /home/x/p/loja/node_modules/.bin/jest --maxWorkers=6", "Jest"), ("node /home/x/p/loja/node_modules/jest-worker/build/workers/processChild.js", "Jest"),
+            ("node (vitest 2)", "Vitest"), ("node /p/a/node_modules/vitest/dist/workers/forks.js", "Vitest"), ("node C:\\p\\a\\node_modules\\vitest\\vitest.mjs", "Vitest"),
+            ("node /p/a/node_modules/.bin/playwright test", "Playwright"), ("node /p/a/node_modules/@playwright/test/cli.js test", "Playwright"), ("node /p/a/node_modules/playwright/lib/common/process.js", "Playwright"),
+            ("node /p/a/node_modules/typescript/bin/tsc --watch", "TypeScript"), ("/p/a/node_modules/@esbuild/linux-x64/bin/esbuild --service=0.25", "esbuild"),
+            ("/usr/bin/python3 -m pytest -x", "pytest"), ("/p/a/.venv/bin/python /p/a/.venv/bin/pytest", "pytest"),
+            ("java -a -b -c -d -e -f -g -h -cp /x/gradle-launcher-8.5.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.5", "Gradle"), ("sh ./gradlew build", "Gradle"),
+            // O que já tinha nome continua com ele.
+            ("node /p/a/node_modules/vite/bin/vite.js", "Vite"), ("node /p/a/node_modules/tsx/dist/cli.mjs", "cli.mjs"),
+        ] { assert_eq!(que_e(&a(l)), q, "{l}") }
+    }
+
+    #[test]
+    fn o_gasto_no_wsl_tem_dono() {
+        for (raiz, pasta, linha, d) in [
+            ("/home/x/p/loja", "/home/x/p/loja/apps/api", "node dist/main.js", "loja"), ("", "/home/x/p/painel", "node a.js", "painel"),
+            // A pasta pessoal pode ser um repositório, e não é um projeto.
+            ("/home/x", "/home/x", "node /home/x/p/loja/node_modules/.bin/vite", "loja"),
+            ("", "/home/x/.gradle/daemon/8.5", "java -cp /home/x/.gradle/lib/gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.5", "Gradle"),
+            ("", "/var/lib/postgresql/16/main", "/usr/lib/postgresql/16/bin/postgres -D /var/lib/postgresql/16/main", "PostgreSQL"),
+            ("", "/tmp/claude-1000/algo/scratchpad", "node /tmp/a/b/teste.js", "teste.js"),
+            ("", "/home/x", "/home/x/.antigravity-server/bin/language_server", "Antigravity"), ("", "/", "/usr/lib/systemd/systemd-journald", "systemd-journald"), ("", "", "", ""),
+        ] { assert_eq!(dono(raiz, pasta, linha), d, "{pasta} {linha}") }
+
+        let p = |t: &str| interpreta_peso(t).into_iter().map(|x| (x.0, x.1.round() as i32)).collect::<Vec<_>>();
+        let n = |s: &str, v| (s.to_string(), v);
+        assert_eq!(p("1000\n400\t/home/x/p/loja\t/home/x/p/loja/api\t\tnode a\n300\t\t/\tpainel\tpostgres: x\n200\t/home/x/p/loja\t/home/x/p/loja/web\t\tnode b\tc\n50\t\t/home/x/p/so\t\tsh\n"), [n("loja", 60), n("painel", 30)]);
+        assert_eq!(p("100\n60\t\t/\t/banco\tredis-server\n29\t\t/home/x/p/loja\t\tnode a\n"), [n("banco", 60)], "o segundo não chega à metade");
+        for t in ["", "0\ntotal", "sh: awk: not found\n", "100\n", "100\n19\t\t/home/x/p/loja\t\tnode a\n", "100\n90\tx\n", "100\n90\t\t\t\t\n"] { assert_eq!(p(t), [], "{t:?}") }
+    }
+
+    #[test]
+    fn nao_culpa_o_que_nao_e_projeto() {
+        // Aberto pelo Windows, o WSL começa na pasta de lá: "mais em c" ou o nome da pessoa não dizem nada.
+        for pasta in ["/mnt/c", "/mnt/c/Users", "/mnt/c/Users/Fulano", "/mnt/c/WINDOWS/system32", "/mnt/c/Program Files/Algo"] { assert_eq!(dono("", pasta, "python3 conta.py"), "conta.py", "{pasta}") }
+        assert_eq!(dono("", "/mnt/c/Users/Fulano/loja", "node a.js"), "loja");
+        // Um pedaço do código escrito na linha de comando não é nome, e iria parar no disco.
+        for (l, q) in [("python3 -c import os; x()", "python3"), ("node -e const senha='abc'", "node"), ("node --no-warnings --eval fetch('http://a/b')", "node"), ("python3 -u conta.py -c 3", "conta.py")] { assert_eq!(que_e(&a(l)), q, "{l}") }
+    }
+
+    /// Mede de verdade, só lendo, e mostra quanto demora. Os nomes não aparecem. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn projetos_agora() {
+        for (entre, prazo) in [("1", 5000), ("1", 5000), ("0.5", 2000), ("0.5", 2000)] {
+            let t = std::time::Instant::now();
+            let v = projetos(entre, Duration::from_millis(prazo));
+            println!("PROJETOS com {entre} s em {:?}: {:?}", t.elapsed(), v.as_ref().map(|v| v.iter().map(|x| (x.0.chars().count(), x.1.round())).collect::<Vec<_>>()));
+            assert!(v.is_some());
+        }
     }
     #[test]
     fn separa_ferramentas_do_que_e_da_pessoa() {

@@ -32,13 +32,18 @@ pub enum Pedido {
     Picos,
     SoltaPicos,
     GravaPicos(String),
+    /// O que mais pesa dentro do WSL, durante um pico dele.
+    Projetos(Por),
+    /// As sessões do Claude, para a ilha continuar de onde parou.
+    GravaSessoes(String),
 }
 
 pub enum Evento {
     /// `wsl` traz a memória dele em GB e a parte do processador em %.
     Lista { por: Por, linhas: Vec<Linha>, procs: usize, wsl: Option<(f32, f32)> },
     /// Quem mais pesa agora: nome, e % do PC inteiro ou GB. Nada quando ninguém se destaca.
-    Alerta { por: Por, culpado: Option<(String, f32)> },
+    /// `dentro`: se for o WSL, o mesmo que em `Projetos`.
+    Alerta { por: Por, culpado: Option<(String, f32)>, dentro: Vec<(String, f32)> },
     Wsl(Option<f32>),
     /// Os programas mais pesados desde a medida anterior: nome, % do PC inteiro e GB.
     Picos(Vec<(String, f32, f32)>),
@@ -71,6 +76,11 @@ pub enum Evento {
     Versao { achou: Option<Option<crate::atualiza::Nova>>, pediu: bool },
     Trocou(std::result::Result<(), &'static str>),
     Uso(crate::sensores::Uso),
+    /// Os projetos que mais pesam no processador dentro do WSL, e a parte de cada um no que o WSL usa (%). Na memória, quanto
+    /// dela é cache (GB).
+    Projetos(Por, Vec<(String, f32)>),
+    Disco(crate::disco::Noticia),
+    Brilho(crate::brilho::Noticia),
 }
 
 #[derive(Clone)]
@@ -102,6 +112,7 @@ fn laco(rp: Receiver<Pedido>, s: Saida) {
             Pedido::Picos => s.manda(Evento::Picos(amostra(&mut p, &mut marca))),
             Pedido::SoltaPicos => marca = Marca::default(),
             Pedido::GravaPicos(t) => crate::picos::grava(&t),
+            Pedido::GravaSessoes(t) => crate::guarda::grava(&t, false),
             Pedido::Wsl => { let w = mem_wsl(&p.le()); p.solta(); s.manda(Evento::Wsl(w)) }
             Pedido::Lista(por) => { let (linhas, procs, wsl) = lista(&mut p, por); s.manda(Evento::Lista { por, linhas, procs, wsl }) }
             Pedido::Alerta(por) => {
@@ -109,8 +120,13 @@ fn laco(rp: Receiver<Pedido>, s: Saida) {
                 let mut m = Marca::default();
                 p.le_desde(&mut m);
                 std::thread::sleep(Duration::from_millis(250));
-                s.manda(Evento::Alerta { por, culpado: culpado(&amostra(&mut p, &mut m), por) })
+                let culpado = culpado(&amostra(&mut p, &mut m), por);
+                if culpado.as_ref().is_none_or(|c| c.0 != "WSL") { s.manda(Evento::Alerta { por, culpado, dentro: Vec::new() }); continue }
+                // O aviso não atrasa mais que isto. E com pressa, meio segundo entre as leituras já diz quem é.
+                let s = s.clone();
+                std::thread::spawn(move || { let dentro = dentro_do_wsl(por, "0.5", Duration::from_secs(2)); s.manda(Evento::Alerta { por, culpado, dentro }) });
             }
+            Pedido::Projetos(por) => { let s = s.clone(); std::thread::spawn(move || { let v = dentro_do_wsl(por, "1", Duration::from_secs(5)); s.manda(Evento::Projetos(por, v)) }); }
         }
     }
 }
@@ -167,12 +183,72 @@ pub fn frase_culpado(c: Option<(String, f32)>, por: Por) -> String {
     })
 }
 
+/// ", mais em loja" ou ", 9 são cache", para o fim da frase do culpado.
+pub fn frase_dentro(c: &Option<(String, f32)>, por: Por, dentro: &[(String, f32)]) -> String {
+    let (Some(c), Some(d)) = (c, dentro.first()) else { return String::new() };
+    if por != Por::Mem { return format!(", mais em {}", crate::claude::corta(&d.0, 24)) }
+    crate::picos::cache(d.1, c.1).map_or(String::new(), |n| format!(", {n} {} cache", if n == 1 { "é" } else { "são" }))
+}
+
+/// O que pesa dentro do WSL (veja `Evento::Projetos`), ou nada se ele não responder a tempo. Nunca liga o WSL.
+fn dentro_do_wsl(por: Por, entre: &'static str, prazo: Duration) -> Vec<(String, f32)> {
+    // As capturas da ilha de teste podem ser publicadas: nada de projetos de verdade.
+    if cfg!(test) || crate::som::SO.is_some() { return if por == Por::Mem { vec![("cache".into(), 9.1)] } else { vec![("loja".into(), 61.0), ("painel".into(), 32.0)] } }
+    // Com o WSL travado, nem ler um arquivo dele volta: quem espera é outra thread.
+    let (t, r) = channel();
+    std::thread::spawn(move || { let _ = t.send(le_dentro(por, entre, prazo)); });
+    r.recv_timeout(prazo).ok().flatten().unwrap_or_default()
+}
+
+fn le_dentro(por: Por, entre: &str, prazo: Duration) -> Option<Vec<(String, f32)>> {
+    let fim = Instant::now() + prazo;
+    let nome = padrao_ligada(prazo)?;
+    if por == Por::Mem { return cache_de(&std::fs::read_to_string(format!(r"\\wsl.localhost\{nome}\proc\meminfo")).ok()?).map(|c| vec![("cache".into(), c)]) }
+    crate::servicos::projetos(entre, fim.saturating_duration_since(Instant::now()))
+}
+
+/// O nome da distribuição padrão, se ela está ligada. O WSL pode estar ligado só com outra, e perguntar algo à padrão a ligaria.
+pub fn padrao_ligada(prazo: Duration) -> Option<String> {
+    let nome = distro()?;
+    let (_, ligadas) = wsl_ate(&["--list", "--running", "--quiet"], b"", prazo)?;
+    tem_distro(&ligadas, &nome).then_some(nome)
+}
+
+/// A resposta vem em UTF-16 ou, conforme o PC, em UTF-8.
+fn tem_distro(lista: &[u8], nome: &str) -> bool {
+    let b: Vec<u8> = lista.iter().copied().filter(|b| *b != 0).collect();
+    let t = if b.len() < lista.len() { String::from_utf16_lossy(&lista.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(&b).into_owned() };
+    t.lines().any(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').eq_ignore_ascii_case(nome))
+}
+
+/// Do `meminfo`, o que o Linux devolveria se alguém pedisse, em GB. O que é compartilhado entra em `Cached`, mas não sai.
+fn cache_de(t: &str) -> Option<f32> {
+    let kb = |n: &str| t.lines().find_map(|l| l.strip_prefix(n)?.trim().strip_suffix("kB")?.trim().parse::<f32>().ok());
+    Some((kb("Cached:")? + kb("Buffers:").unwrap_or(0.0) + kb("SReclaimable:").unwrap_or(0.0) - kb("Shmem:").unwrap_or(0.0)).max(0.0) * 1024.0 / GB)
+}
+
 /// "Ubuntu, 3,8 GB, 54% do processador", ou só a memória. Se não couber, quem encolhe é o nome, e não os números.
 pub fn frase_wsl(distro: &str, gb: f32, cpu: Option<f32>, cabe: impl Fn(&str) -> bool) -> String {
     let fim = cpu.map_or_else(|| format!(", {} GB de memória", crate::num(gb, 1)), |c| format!(", {} GB, {c:.0}% do processador", crate::num(gb, 1)));
     let (mut s, mut n) = (format!("{distro}{fim}"), distro.chars().count());
     while n > 1 && !cabe(&s) { n -= 1; s = format!("{}…{fim}", distro.chars().take(n).collect::<String>().trim_end()) }
     s
+}
+
+/// A linha do WSL com o que resta no disco, se couber inteira.
+pub fn com_disco(s: String, resta: Option<String>, cabe: impl Fn(&str) -> bool) -> String { resta.map(|r| format!("{s}, {r}")).filter(|x| cabe(x)).unwrap_or(s) }
+
+/// O que para junto com o WSL: conversas do Claude trabalhando e serviços abertos. Nada, se a ilha não conhece nenhum.
+pub fn o_que_cai(conversas: usize, servicos: usize) -> Option<String> {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    let c = format!("{conversas} conversa{} do Claude", s(conversas));
+    let v = format!("{servicos} serviço{}", s(servicos));
+    Some(match (conversas, servicos) {
+        (0, 0) => return None,
+        (n, 0) => format!("{c} {} parar no meio", if n == 1 { "vai" } else { "vão" }),
+        (0, n) => format!("{v} {} cair", if n == 1 { "vai" } else { "vão" }),
+        _ => format!("{c} e {v} vão cair"),
+    })
 }
 
 /// Os mais pesados em processador e em memória. Na primeira vez não há com o que comparar, e a CPU vem zerada.
@@ -211,7 +287,7 @@ fn conhecido(exe: &str) -> Option<&'static str> {
 
 /// A ilha de teste mostra os programas de verdade de quem está usando o PC: nela, encerrar e parar só fingem. Meio segundo,
 /// para a tela mostrar o andamento.
-fn finge() -> bool { let f = cfg!(test) || crate::som::SO.is_some(); if f { std::thread::sleep(Duration::from_millis(500)) } f }
+pub fn finge() -> bool { let f = cfg!(test) || crate::som::SO.is_some(); if f { std::thread::sleep(Duration::from_millis(500)) } f }
 /// Com um `wsl.exe` de mentira no lugar do verdadeiro, as ações do WSL podem ir até o fim.
 fn finge_wsl() -> bool { WSL == "wsl.exe" && finge() }
 
@@ -307,6 +383,34 @@ mod testes {
     }
 
     #[test]
+    fn o_alerta_diz_o_que_pesa_no_wsl() {
+        let c = |v| Some(("WSL".to_string(), v));
+        let f = |v, por, d: &[(&str, f32)]| { let d: Vec<_> = d.iter().map(|x| (x.0.to_string(), x.1)).collect(); frase_culpado(c(v), por) + &frase_dentro(&c(v), por, &d) };
+        assert_eq!([f(54.2, Por::Cpu, &[("loja", 60.0), ("painel", 31.0)]), f(54.2, Por::Cpu, &[])], ["WSL usa 54%, mais em loja", "WSL usa 54%"]);
+        assert_eq!(f(54.2, Por::Cpu, &[("um-projeto-de-nome-comprido-demais", 60.0)]), "WSL usa 54%, mais em um-projeto-de-nome-comp…");
+        assert_eq!([f(12.6, Por::Mem, &[("cache", 9.1)]), f(5.0, Por::Mem, &[("cache", 1.2)]), f(5.0, Por::Mem, &[("cache", 0.99)])], ["WSL usa 12,6 GB, 9 são cache", "WSL usa 5,0 GB, 1 é cache", "WSL usa 5,0 GB"]);
+        assert_eq!(frase_dentro(&None, Por::Cpu, &[("loja".into(), 60.0)]), "", "sem culpado, sem complemento");
+
+        let m = "MemTotal:       16000000 kB\nMemFree:          500000 kB\nBuffers:          524288 kB\nCached:          9437184 kB\nSwapCached:       999999 kB\nShmem:           1048576 kB\nSReclaimable:     524288 kB\n";
+        assert_eq!((cache_de(m), cache_de("Cached: 2097152 kB"), cache_de(""), cache_de("Cached: x kB")), (Some(9.0), Some(2.0), None, None));
+        let u = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        assert!(tem_distro(&u("docker-desktop\r\nUbuntu\r\n"), "Ubuntu") && tem_distro(b"Ubuntu\r\n", "Ubuntu") && tem_distro(&u("São João\r\n"), "São João"));
+        assert!(!tem_distro(&u("Ubuntu-24.04\r\n"), "Ubuntu") && !tem_distro(b"", "Ubuntu"));
+    }
+
+    /// Pergunta ao WSL de verdade, só lendo, e mostra quanto demora. Dos projetos, só o tamanho do nome. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn dentro_do_wsl_agora() {
+        for (por, entre, prazo) in [(Por::Mem, "", 2000), (Por::Mem, "", 2000), (Por::Cpu, "0.5", 2000), (Por::Cpu, "0.5", 2000), (Por::Cpu, "1", 5000)] {
+            let t = Instant::now();
+            let v = le_dentro(por, entre, Duration::from_millis(prazo));
+            println!("DENTRO {} em {:?}: {:?}", if por == Por::Mem { "memória" } else { "processador" }, t.elapsed(), v.as_ref().map(|v| v.iter().map(|x| (x.0.chars().count(), x.1)).collect::<Vec<_>>()));
+            assert!(v.is_some());
+        }
+    }
+
+    #[test]
     fn a_lista_nao_junta_o_que_da_para_encerrar() {
         let g = |exe: &str, cpu| Grupo { exe: exe.into(), pids: vec![1], mem: 1 << 30, cpu, gpu: 0.0 };
         let linhas = |protege: &[&str]| agrupa(["MsMpEng.exe", "MpCmdRun.exe", "jogo.exe", "ajuda.exe", "vgc.exe"].iter().zip([9.0, 8.0, 7.0, 6.0, 5.0]).map(|(e, c)| g(e, c)).collect(), Por::Cpu,
@@ -329,6 +433,21 @@ mod testes {
         assert_eq!(frase_wsl("Ubuntu", 3.8, None, |_| false), "U…, 3,8 GB de memória", "sem espaço nenhum também termina");
     }
 
+    #[test]
+    fn o_disco_so_entra_se_couber() {
+        let f = |d: &str, max| { let cabe = |s: &str| s.chars().count() <= max; com_disco(frase_wsl(d, 3.84, None, cabe), Some("restam 120 GB no C:".into()), cabe) };
+        assert_eq!(f("Ubuntu", 60), "Ubuntu, 3,8 GB de memória, restam 120 GB no C:");
+        assert_eq!([f("Ubuntu", 40), f("SUSE-Linux-Enterprise-15-SP5", 40)], ["Ubuntu, 3,8 GB de memória", "SUSE-Linux-Enterpris…, 3,8 GB de memória"]);
+        assert_eq!(com_disco("Ubuntu, sem usar memória".into(), None, |_| true), "Ubuntu, sem usar memória");
+    }
+
+    #[test]
+    fn o_que_para_junto_com_o_wsl() {
+        let f = |c, s| o_que_cai(c, s).unwrap_or_default();
+        assert_eq!([f(0, 0), f(1, 0), f(2, 0), f(0, 1), f(0, 3)], ["", "1 conversa do Claude vai parar no meio", "2 conversas do Claude vão parar no meio", "1 serviço vai cair", "3 serviços vão cair"]);
+        assert_eq!([f(2, 3), f(1, 1)], ["2 conversas do Claude e 3 serviços vão cair", "1 conversa do Claude e 1 serviço vão cair"]);
+    }
+
     /// Mede os textos novos com as fontes deste PC, sem abrir janela. Não roda sozinho.
     #[test]
     #[ignore]
@@ -342,6 +461,12 @@ mod testes {
         let liberou = d.larg("12,4 GB liberados: 23 abas, 14 apps parados, o WSL não respondeu", F::T12);
         println!("LIBEROU {liberou:.0} de {aviso:.0}");
         assert!(liberou <= aviso);
+        let longo = "um-projeto-de-nome-comprido-demais".to_string();
+        let pico = |tipo, quem: &[(&str, f32)], dentro: &[(String, f32)]| crate::picos::Pico { inicio: 1, segundos: 20, tipo, maximo: 99.0, quem: quem.iter().map(|q| (q.0.into(), q.1)).collect(), dentro: dentro.to_vec() }.detalhe();
+        for s in [pico(crate::picos::Tipo::Cpu, &[("WSL", 100.0)], &[(longo.clone(), 60.0), (longo.clone(), 40.0)]), pico(crate::picos::Tipo::Cpu, &[("WSL", 50.0), ("Antivírus do Windows", 40.0)], &[(longo.clone(), 60.0)]), pico(crate::picos::Tipo::Memoria, &[("WSL", 12.7), ("Antivírus do Windows", 10.4)], &[("cache".into(), 10.0)])] {
+            println!("PICO {:.0} de {:.0}: {s}", d.larg(&s, F::T12), LARG - 122.0);
+            assert!(d.larg(&s, F::T12) <= LARG - 122.0);
+        }
         for n in ["Ubuntu", "Ubuntu-24.04", "docker-desktop", "SUSE-Linux-Enterprise-15-SP5"] {
             let s = frase_wsl(n, 13.8, Some(100.0), |s| d.larg(s, F::T12) <= linha);
             println!("LINHA {:.0} de {linha:.0}: {s}", d.larg(&s, F::T12));
@@ -439,13 +564,15 @@ fn wsl(args: &[&str]) -> std::io::Result<Child> {
     Command::new(if WSL == "wsl.exe" { do_windows(WSL) } else { WSL.into() }).args(args).creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 /// Roda algo no WSL com uma entrada, e devolve o código de saída e o que foi escrito. Desiste depois de 20 segundos.
-pub fn wsl_com(args: &[&str], entrada: &[u8]) -> Option<(i32, Vec<u8>)> {
+pub fn wsl_com(args: &[&str], entrada: &[u8]) -> Option<(i32, Vec<u8>)> { wsl_ate(args, entrada, Duration::from_secs(20)) }
+/// O mesmo, com outro prazo.
+pub fn wsl_ate(args: &[&str], entrada: &[u8], prazo: Duration) -> Option<(i32, Vec<u8>)> {
     use std::io::{Read, Write};
     let mut f = Command::new(do_windows("wsl.exe")).args(args).creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let (mut i, mut o, dados) = (f.stdin.take()?, f.stdout.take()?, entrada.to_vec());
     std::thread::spawn(move || { let _ = i.write_all(&dados); });
     let le = std::thread::spawn(move || { let mut v = Vec::new(); o.read_to_end(&mut v).map(|_| v).ok() });
-    if !espera(Duration::from_secs(20), || !matches!(f.try_wait(), Ok(None))) { let _ = f.kill(); return None }
+    if unsafe { WaitForSingleObject(HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&f)), prazo.as_millis() as u32) } != WAIT_OBJECT_0 { let _ = f.kill(); return None }
     Some((f.wait().ok()?.code()?, le.join().ok()??))
 }
 pub fn agora() -> Option<f32> { mem_wsl(&Processos::default().le()) }

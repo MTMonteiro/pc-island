@@ -2,8 +2,8 @@
 
 Rode `python3 loja/monta.py` para gerar o pacote `loja/pc-island-extensao-<versão>.zip`.
 
-A 1.5.1 está em análise desde 30/12/2026, e a 1.6 só pode ir depois do resultado. Se for preciso refazer a 1.5.1, monte o
-pacote a partir da versão `v0.6.0`: aqui o código já é o da 1.6.
+A 1.5.1 está em análise desde 30/12/2026, e a 1.7 só pode ir depois do resultado. Se for preciso refazer a 1.5.1, monte o
+pacote a partir da versão `v0.6.0`: aqui o código já é o da 1.7.
 
 ## Passos
 
@@ -45,12 +45,12 @@ pacote a partir da versão `v0.6.0`: aqui o código já é o da 1.6.
 
 ## Privacidade
 
-**Finalidade única:** mostrar e controlar as abas do navegador (volume e descanso) pelo programa PC Island, instalado no
-mesmo computador.
+**Finalidade única:** mostrar e controlar as abas do navegador (volume, descanso e ir até a aba) pelo programa PC
+Island, instalado no mesmo computador.
 
 | Permissão | Justificativa |
 |---|---|
-| `tabs` | Ler título, endereço e estado de som das abas, para listar as que tocam som ou estão numa reunião, e descansar as paradas |
+| `tabs` | Ler título, endereço e estado de som das abas, para listar as que tocam som ou estão numa reunião, descansar as paradas e trazer para a frente a aba em que a pessoa clicar |
 | `scripting` | Ajustar o volume dos vídeos e áudios dentro da página e, antes de descansar a aba, conferir se há texto digitado, se a página pediria confirmação para sair e se o site pode mandar notificações |
 | `storage` | Lembrar o volume de cada aba enquanto o navegador está aberto |
 | `nativeMessaging` | Conversar com o programa PC Island, no mesmo computador |

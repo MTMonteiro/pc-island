@@ -2,6 +2,10 @@
 // daqui para lá, a lista de abas; de lá para cá, "v <aba> <0-100>", "m <aba> <0|1>" ou "lista".
 // Para descansar abas: "conta <min>" recebe "paradas\n<quantas>\n<abertas>"; "descansa <min>" recebe
 // "descanso\n<quantas dormiram>" e depois um "paradas" novo.
+// "a <aba>" mostra a aba; "recarrega" troca esta extensão pela que a ilha acabou de gravar no disco.
+// A instalada à mão. A da loja tem outro ID e se atualiza sozinha; o campo "key" não serve para saber, porque o Chrome
+// também o põe na da loja.
+const A_MAO = 'fdihpdmdogjbgmdajkdeioamjbclidbg';
 let porta = null, espera = null, tentativa = null;
 
 const guardados = async () => (await chrome.storage.session.get('v')).v ?? {};
@@ -157,9 +161,23 @@ async function lista() {
 }
 function logo() { clearTimeout(espera); espera = setTimeout(lista, 200); }
 
+// Focar a janela também a tira da barra de tarefas, e a que estava maximizada volta maximizada.
+async function mostra(id) {
+  const t = await chrome.tabs.update(id, { active: true }).catch(() => null);
+  if (t) await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
+}
+
+// Recarregar apaga a sessão, e uma aba que dorme não tem página de onde o volume volte. Passa pelo disco, só até a volta.
+async function recarrega() {
+  await chrome.storage.local.set(await chrome.storage.session.get(['v', 'ouvidas'])).catch(() => {});
+  chrome.runtime.reload();
+}
+
 async function recebe(msg) {
   const [o, a, b] = String(msg).split(' ');
   if (o === 'lista') return logo();
+  if (o === 'recarrega') return chrome.runtime.id === A_MAO ? recarrega() : undefined;
+  if (o === 'a') return /^\d+$/.test(a) ? mostra(Number(a)) : undefined;
   if (o === 'conta' || o === 'descansa') return /^\d+$/.test(a) ? (o === 'conta' ? conta : descansa)(Number(a)) : undefined;
   const id = Number(a), n = Number(b);
   if (!Number.isInteger(id) || !Number.isFinite(n)) return;
@@ -213,7 +231,8 @@ chrome.tabs.onReplaced.addListener(async (novo, antigo) => {
 chrome.runtime.onStartup.addListener(conecta);
 chrome.runtime.onInstalled.addListener(async () => {
   conecta();
-  const abas = await chrome.tabs.query({});
+  const antes = await chrome.storage.local.get(null), abas = await chrome.tabs.query({});
+  await chrome.storage.local.clear();
   for (const t of abas) roda(t.id, desligaAntiga, [], 'ISOLATED');
   // Recarregar a extensão apaga os volumes guardados, mas as páginas abertas continuam baixas: o número volta delas, para a
   // próxima página da mesma aba não tocar a 100%. Uma aba travada não responde, e não pode segurar as outras.
@@ -222,8 +241,10 @@ chrome.runtime.onInstalled.addListener(async () => {
   abas.forEach(({ id }, i) => {
     const f = lidos[i]?.find(q => q.frameId === 0)?.result;
     if (typeof f === 'number' && f >= 0 && f < 1 && !(id in v)) v[id] = Math.round(f * 100);
+    else if (antes.v && id in antes.v && !(id in v)) v[id] = antes.v[id];
   });
   await guarda(v);
+  if (antes.ouvidas) await chrome.storage.session.set({ ouvidas: { ...antes.ouvidas, ...(await chrome.storage.session.get('ouvidas')).ouvidas } });
   logo();
 });
 conecta();

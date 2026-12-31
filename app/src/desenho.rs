@@ -5,7 +5,8 @@ use crate::config::{LEMBRETES_MAX, TAMANHOS};
 use crate::foco::{Fase, Quando, CICLOS};
 use crate::posicao::{lado, presa, Lado, Presa};
 use crate::tema::*;
-use crate::trabalho::{frase_wsl, Por};
+use crate::trabalho::{com_disco, frase_wsl, o_que_cai, Por};
+use crate::disco::Etapa;
 use crate::claude::Estado;
 use crate::servicos::{tempo, Lado as De, Parar};
 use crate::{num, App, TipoAlerta, Versao, Vista, Wsl, HIST, TELAS, faixa};
@@ -21,15 +22,18 @@ use windows_numerics::Vector2;
 
 pub const LARG: f32 = 468.0;
 /// Raio da curva que liga a ilha à borda da tela, como num notch.
-const CURVA: f32 = 10.0;
+pub const CURVA: f32 = 10.0;
 const MAR: f32 = 104.0; const CAB: f32 = 34.0; const LIN: f32 = 35.0; const WSL_H: f32 = 56.0; const PE_LARG: f32 = 48.0; const PE_ALT: f32 = 42.0; pub const ABAS: f32 = 34.0; const ENGRENAGEM: f32 = 44.0;
 /// Quanto a área de um controle passa das pontas da barra: a bolinha sobra para fora em 0% e em 100%.
 pub const FOLGA: f32 = 12.0;
+/// Espaço entre a ilha flutuante e a borda da tela.
+const VAO: f32 = 6.0;
 const USO: f32 = 40.0; const REDE: f32 = 34.0; const DESCANSO: f32 = 42.0; const MIDIA: f32 = 58.0;
 const FEITO: &str = "\u{E73E}"; const PERGUNTA: &str = "\u{E9CE}"; const ERRO: &str = "\u{E7BA}";
 const CAMERA: &str = "\u{E722}"; const TRABALHA: &str = "\u{E895}"; const VOLTA: &str = "\u{E892}"; const TOCA: &str = "\u{E768}"; const PARA: &str = "\u{E769}"; const PULA: &str = "\u{E893}";
 const PONTA: f32 = 74.0; const PASSO: f32 = 60.0;
 const CLAUDE: f32 = 52.0; const LIM_CAB: f32 = 30.0; const LIM: f32 = 27.0; const LIM_FIM: f32 = 9.0; pub const SERV_MAX: usize = 7; pub const PICOS_MAX: usize = 4; const PORTA: f32 = 66.0; const BUSCA: f32 = 46.0; const LUPA: &str = "\u{E721}"; const XIS: &str = "\u{E711}"; const POMO: f32 = 112.0; const DURACAO: f32 = 42.0; const EDITA: f32 = 88.0; const DISP: f32 = 31.0; pub const SOM_MAX: usize = 8;
+const CHAMADA: f32 = 18.0; const BRILHO: f32 = 40.0; const SOL: &str = "\u{E706}";
 const ALTO: &str = "\u{E767}"; const MUDO: &str = "\u{E74F}"; const MICRO: &str = "\u{E720}"; const SEM_MIC: &str = "\u{F781}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -37,6 +41,20 @@ pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConf
     PomoVai, PomoPula, PomoZera, Passo(Campo, i8), SomAviso, LembLiga(usize), LembEdita(usize), LembNovo, LembTipo(bool), LembApaga, LembFim, Texto, AvisoOk, AvisoAdia, AvisoComeca,
     Tema(usize), Destaque(usize), Tamanho(u32), Formato(bool), AguaPilula, PadraoVisual,
     ClaudeVai(u32), Claude, VerPicos, Picos, Telas, Video, VideoSim, VideoNao, Limites, LimAvisa, Acordado, LimPilula(usize), Entra(usize), Servicos, ServAbre(u16), ServPara(u32, bool), ServConfirma, ServCancela, ServTodos, ServBusca, ServLimpa, Jogo, Versoes, Procura, Atualiza, MicMudo, MidiaVai, MidiaVolta, MidiaPula, AbasDescansa, AbasAuto, Libera, Grava(i32),
+    /// Ir até a aba desta linha da tela Som.
+    AbaVai(usize),
+    /// A sobra do Docker: medir e perguntar, apagar, desistir.
+    DiscoMede,
+    DiscoApaga,
+    DiscoNao,
+    /// A tela do Windows que mostra o que ocupa o disco.
+    DiscoVe,
+    /// Manter a tela ligada por tantas horas; zero desliga.
+    TelaLigada(u8),
+    /// A pílula vira uma linha fina quando cobre uma janela.
+    Encolhe,
+    /// O controle do brilho deste monitor.
+    Brilho(usize),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
     Nada }
 /// Os controles deslizantes da aparência.
@@ -86,13 +104,14 @@ impl Desenho {
     }
 
     /// Só nos testes: grava o último quadro, porque a ilha de teste não aparece na tela.
-    pub fn fotografa(&self) {
+    pub fn fotografa(&self) { self.fotografa_em(&std::env::temp_dir().join("pc-island-quadro.bin")) }
+    pub fn fotografa_em(&self, arquivo: &std::path::Path) {
         if self.bits.is_null() { return }
         let (w, h) = self.cap;
         let px = unsafe { std::slice::from_raw_parts(self.bits.cast::<u8>(), (w * h * 4) as usize) };
         let mut v = [w.to_le_bytes(), h.to_le_bytes()].concat();
         v.extend_from_slice(px);
-        let _ = std::fs::write(std::env::temp_dir().join("pc-island-quadro.bin"), v);
+        let _ = std::fs::write(arquivo, v);
     }
 
     pub fn larg(&self, s: &str, f: F) -> f32 {
@@ -153,7 +172,9 @@ impl Desenho {
 
 /// Um pedaço da pílula. `icones` substitui o texto; `titulo` é um valor longo, que só cabe com ela deitada.
 #[derive(Default)]
-struct Celula { nome: String, valor: String, pct: f32, cheio: bool, larg: f32, icones: Vec<(&'static str, u32)>, titulo: bool }
+struct Celula { nome: String, valor: String, pct: f32, cheio: bool, larg: f32, icones: Vec<(&'static str, u32)>, titulo: bool,
+    /// No lugar do nome, com o número ao lado.
+    icone: Option<(&'static str, u32)> }
 
 /// "850 KB/s" ou "2,4 MB/s".
 fn taxa(b: f32) -> String { if b < 1e6 { format!("{:.0} KB/s", b / 1e3) } else { format!("{} MB/s", num(b / 1e6, 1)) } }
@@ -237,6 +258,7 @@ impl App {
 
     fn tam_vista(&self, v: Vista) -> (f32, f32) {
         match v {
+            Vista::Repouso if self.recua.cobre => crate::recua::tam(lado(&self.cfg.pos).is_some()),
             Vista::Repouso => self.tam_pilula(lado(&self.cfg.pos).is_some()),
             Vista::Alerta => {
                 let botoes: f32 = self.alerta.botoes().iter().map(|b| self.des.larg(b.0, F::T13) + 34.0).sum();
@@ -247,6 +269,7 @@ impl App {
                 if !self.recursos().is_empty() { h += MAR }
                 h += self.alt_rede() + self.alt_descanso();
                 if self.mostra(true, self.i_apps) { h += CAB + LIN * 5.0 }
+                if self.disco.tem_linha() { h += WSL_H }
                 if self.tem("wsl", true) { h += WSL_H }
                 // Nunca menor que a pílula em pé, senão o mouse ficaria de fora ao abrir.
                 (LARG, if lado(&self.cfg.pos).is_some() { h.max(self.tam_pilula(true).1) } else { h })
@@ -257,7 +280,7 @@ impl App {
             Vista::Claude => (LARG, ABAS + self.alt_limites() + if self.tem_claude() { CLAUDE * self.claude.v.len().clamp(1, crate::claude::MAX) as f32 } else { 0.0 }),
             Vista::Guia => (LARG, 44.0 + 42.0 + PASSO * 3.0 + 50.0),
             Vista::Mostrar => (LARG, ABAS + 8.0 + 31.0 * (self.itens.len() + 1) as f32 + 8.0 + 48.0),
-            Vista::Editor => (LARG, ABAS + 39.0 * 13.0 + 48.0),
+            Vista::Editor => (LARG, ABAS + 39.0 * 14.0 + 48.0),
             Vista::Programar => (LARG, ABAS + 39.0 * 5.0 + 48.0),
             Vista::Tema => (LARG, ABAS + 34.0 + 106.0 + 40.0 + 101.0 + 120.0 + 48.0),
         }
@@ -265,12 +288,34 @@ impl App {
 
     /// Deitada, os itens ficam lado a lado; em pé, empilhados.
     pub fn tam_pilula(&self, em_pe: bool) -> (f32, f32) {
-        let c = self.celulas();
+        let c = self.celulas(em_pe);
         if em_pe { (PE_LARG, c.len().max(1) as f32 * PE_ALT) } else { (c.iter().map(|c| c.larg).sum::<f32>().max(62.0), 28.0) }
     }
 
+    /// Onde a pílula inteira fica na tela, mesmo enquanto ela é só um traço.
+    pub fn lugar(&self) -> RECT { self.tela.lugar(&self.cfg.pos, self.tam_pilula(lado(&self.cfg.pos).is_some()), if self.cfg.notch { 0.0 } else { VAO }) }
+
+    /// O que a novidade mais importante das sessões do Claude pede: responder, ver um erro ou só saber que acabou.
+    fn novidade(&self) -> Option<Estado> {
+        if !self.tem_claude() || self.claude.novas() == 0 { return None }
+        Some([Estado::Espera, Estado::Erro].into_iter().find(|e| self.claude.v.iter().any(|s| s.novo && s.estado == *e)).unwrap_or(Estado::Fim))
+    }
+
+    /// Todas as contas do Claude numa célula só, na ordem da aba, com o nível da mais apertada. Com três ou mais, ou em pé,
+    /// não cabem todas: fica só o pior número.
+    fn celula_limites(&self, em_pe: bool) -> Option<Celula> {
+        let v: Vec<(usize, f32)> = self.limites.iter().filter_map(|c| Some((c.n, crate::limites::principal(c)?))).collect();
+        let pior = v.iter().map(|c| c.1).reduce(f32::max)?;
+        let nome = if v.len() == 1 && !em_pe { crate::limites::rotulo(v[0].0, self.limites.len() > 1) } else { "Claude".into() };
+        let (valor, larg) = match v[..] {
+            [(_, a), (_, b)] if !em_pe && self.limites.len() == 2 => (format!("{a:.0} | {b:.0}"), if pior.round() < 100.0 { 104.0 } else { 114.0 }),
+            _ => (format!("{pior:.0}"), if nome == "Claude" { 78.0 } else { 90.0 }),
+        };
+        Some(Celula { nome, valor, pct: pior, cheio: pior >= self.cfg.limite as f32, larg, ..Default::default() })
+    }
+
     /// O que a pílula mostra: os itens escolhidos e, enquanto roda, os minutos do pomodoro.
-    fn celulas(&self) -> Vec<Celula> {
+    fn celulas(&self, em_pe: bool) -> Vec<Celula> {
         let texto = |nome: &str, valor: String, pct: f32, larg: f32| Celula { nome: nome.into(), valor, pct, larg, ..Default::default() };
         let mut v = Vec::new();
         for i in (0..self.itens.len()).filter(|&i| self.a_vista(false, i)) {
@@ -281,10 +326,7 @@ impl App {
                     let gb = match self.wsl { Wsl::Ligado(g) => format!("{} GB", num(g, 1)), Wsl::Parado => "off".into(), _ => "…".into() };
                     v.push(texto("WSL", gb, self.wsl_gb().unwrap_or(0.0) * 100.0 / self.tot.cheio.max(1.0), 86.0));
                 }
-                "limites" => if self.cfg.limites { for c in &self.limites { if let Some(p) = crate::limites::principal(c) {
-                    let nome = crate::limites::rotulo(c.n);
-                    v.push(Celula { cheio: p >= self.cfg.limite as f32, ..texto(&nome, format!("{p:.0}"), p, if c.n == 0 { 78.0 } else { 90.0 }) })
-                } } },
+                "limites" => if self.cfg.limites { v.extend(self.celula_limites(em_pe)) },
                 "rede" => v.push(texto("Net", taxa(self.taxa.0), 0.0, 92.0)),
                 "bateria" => if let Some(b) = self.bateria { v.push(Celula { cheio: b.pct <= 15 && !b.carregando, ..texto("Bat", format!("{}%", b.pct), b.pct as f32, 72.0) }) },
                 "uso" => {
@@ -302,7 +344,11 @@ impl App {
         }
         // "Liberar memória" leva uns 30 segundos: a pílula mostra que ainda está em andamento.
         if self.libera.is_some() { v.push(Celula { larg: 34.0, icones: vec![(TRABALHA, ESPUMA)], ..Default::default() }) }
-        if self.tem_claude() && self.claude.novas() > 0 { v.push(texto("Avisos", self.claude.novas().to_string(), 0.0, 78.0)) }
+        // Os ícones são os da aba Claude. Quem espera uma resposta ganha o fundo cheio, para não passar por só mais um número.
+        if let Some(e) = self.novidade() {
+            let (icone, pct) = match e { Estado::Espera => ((PERGUNTA, AREIA), 100.0), Estado::Erro => ((ERRO, ROSA), 0.0), _ => ((FEITO, ESPUMA), 0.0) };
+            v.push(Celula { icone: Some(icone), ..texto("", self.claude.novas().to_string(), pct, 52.0) });
+        }
         if self.pomo.andou() {
             let (resta, total) = (self.pomo_resta(), self.pomo.total(self.cfg.foco, self.cfg.pausa).as_secs_f32().max(1.0));
             v.push(texto(if self.pomo.fase == Fase::Foco { "Foco" } else { "Pausa" }, self.pomo_minutos().to_string(), resta * 100.0 / total, 74.0));
@@ -311,7 +357,10 @@ impl App {
     }
 
     /// Muda quando a pílula precisa ser redesenhada.
-    pub fn assinatura(&self) -> String { self.celulas().iter().map(|c| format!("{}{}{:.0}{}{:?};", c.nome, c.valor, c.pct, c.cheio, c.icones)).collect() }
+    pub fn assinatura(&self) -> String {
+        if self.recua.cobre { return format!("traço {:?}", self.novidade()) }
+        self.celulas(lado(&self.cfg.pos).is_some()).iter().map(|c| format!("{}{}{:.0}{}{:?}{:?};", c.nome, c.valor, c.pct, c.cheio, c.icones, c.icone)).collect()
+    }
 
     pub fn pinta(&mut self, hwnd: HWND) -> Result<()> {
         let (w, h) = self.tam_agora();
@@ -321,9 +370,10 @@ impl App {
         // Presa à borda, as curvas da junção saem para os lados da ilha, ao longo dessa borda. Flutuante, sobra um vão,
         // que também sente o mouse: basta jogar o cursor até o fim da tela.
         let borda = presa(&self.cfg.pos);
-        let (p, vao) = if self.cfg.notch { (borda, 0.0) } else { (Presa::default(), 6.0) };
+        let (p, vao) = if self.cfg.notch { (borda, 0.0) } else { (Presa::default(), VAO) };
         let redondo = self.cfg.cantos as f32 / 50.0;
-        let curva = CURVA * redondo.min(1.0);
+        // No traço não cabe a curva inteira.
+        let curva = (CURVA * redondo.min(1.0)).min(w.min(h) / 2.0);
         let sobra = |junto: bool, preso: bool, na_borda: bool| if junto && !preso { curva } else if na_borda { vao } else { 0.0 };
         let (deitada, em_pe) = (p.cima || p.baixo, p.esq || p.dir);
         let (esq, topo, dir, baixo) = (sobra(deitada, p.esq, borda.esq), sobra(em_pe, p.cima, borda.cima), sobra(deitada, p.dir, borda.dir), sobra(em_pe, p.baixo, borda.baixo));
@@ -375,6 +425,7 @@ impl App {
             let solta = |q: &mut Quadro, y: f32| std::mem::take(&mut q.zonas).into_iter().map(|(r, a)| (ret(r.left + dx, r.top + y, r.right + dx, r.bottom + y), a)).collect::<Vec<_>>();
             vai(&mut q, dy);
             match self.vista {
+                Vista::Repouso if self.recua.cobre => {}
                 Vista::Repouso if encosta.is_some() => self.pilula_em_pe(&mut q),
                 Vista::Repouso => self.pilula(&mut q, 0.0, 0.0),
                 Vista::Alerta => self.d_alerta(&mut q, vw),
@@ -398,6 +449,13 @@ impl App {
                 z.extend(solta(&mut q, y));
             }
             rt.SetTransform(&windows_numerics::Matrix3x2::identity());
+            // O traço leva o miolo claro e a beirada escura: aparece sobre qualquer janela. Só o que pede a pessoa tem cor.
+            if self.vista == Vista::Repouso && self.recua.cobre {
+                let cor = match self.novidade() { Some(Estado::Espera) => ESPUMA, Some(Estado::Erro) => ROSA, _ => NEVOA };
+                // Só no fim da animação: até lá ela ainda é grande, e a cor clara a encheria de uma vez.
+                let forte = self.anim.as_ref().map_or(1.0, |a| ((a.t() - 0.6) / 0.4).clamp(0.0, 1.0));
+                q.redonda(ret(esq + 1.0, topo + 1.0, esq + w - 1.0, topo + h - 1.0), 1.5, cor, forte);
+            }
             rt.PopLayer();
             std::mem::ManuallyDrop::drop(&mut camada.geometricMask);
             // Presa, ela se funde com a borda; solta, um fio claro a separa de janelas escuras.
@@ -408,7 +466,7 @@ impl App {
         };
         self.zonas = zonas;
         unsafe {
-            let c = self.tela.canto(&self.cfg.pos, self.tam(Vista::Repouso).1, px(w), px(h), px(vao));
+            let c = self.tela.canto(&self.cfg.pos, self.tam_pilula(encosta.is_some()).1, px(w), px(h), px(vao));
             let pos = POINT { x: c.x - px(esq), y: c.y - px(topo) };
             let sf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             UpdateLayeredWindow(hwnd, None, Some(&pos), Some(&SIZE { cx: pw, cy: ph }), Some(self.des.dc), Some(&POINT::default()), COLORREF(0), Some(&sf), ULW_ALPHA)
@@ -417,9 +475,9 @@ impl App {
 
     fn pilula_em_pe(&self, q: &mut Quadro) {
         let mut y = 0.0;
-        for c in self.celulas() {
+        for c in self.celulas(true) {
             let base = y + PE_ALT - 0.5;
-            if self.cfg.agua || c.cheio { q.caixa(ret(0.0, base - (PE_ALT - 1.0) * c.pct / 100.0, PE_LARG, base), if c.cheio { AVISO } else { AGUA }, q.alfa) }
+            if self.cfg.agua || c.cheio || c.icone.is_some() { q.caixa(ret(0.0, base - (PE_ALT - 1.0) * c.pct / 100.0, PE_LARG, base), if c.cheio { AVISO } else { AGUA }, q.alfa) }
             if !c.icones.is_empty() || c.titulo {
                 let n = c.icones.len().max(1) as f32;
                 if c.titulo { q.texto(&c.nome, F::N16, ret(0.0, y, PE_LARG, y + PE_ALT), ESPUMA, Em::Meio) }
@@ -427,6 +485,7 @@ impl App {
                 y += PE_ALT;
                 continue;
             }
+            if let Some((s, cor)) = c.icone { q.texto(s, F::Icone, ret(0.0, y + 3.0, PE_LARG, y + 21.0), cor, Em::Meio) }
             q.texto(&c.nome, F::N13, ret(0.0, y + 4.0, PE_LARG, y + 21.0), if c.cheio || q.alfa < 1.0 { AREIA } else { NEVOA }, Em::Meio);
             q.texto(&c.valor, F::N13, ret(0.0, y + 20.0, PE_LARG, y + 38.0), AREIA, Em::Meio);
             y += PE_ALT;
@@ -434,9 +493,9 @@ impl App {
     }
 
     fn pilula(&self, q: &mut Quadro, mut x: f32, y: f32) {
-        for c in self.celulas() {
+        for c in self.celulas(false) {
             let w = c.larg;
-            if self.cfg.agua || c.cheio { q.caixa(ret(x + 0.5, y + 28.0 - 0.28 * c.pct, x + w - 0.5, y + 28.0), if c.cheio { AVISO } else { AGUA }, q.alfa) }
+            if self.cfg.agua || c.cheio || c.icone.is_some() { q.caixa(ret(x + 0.5, y + 28.0 - 0.28 * c.pct, x + w - 0.5, y + 28.0), if c.cheio { AVISO } else { AGUA }, q.alfa) }
             if !c.icones.is_empty() {
                 for (i, (s, cor)) in c.icones.iter().enumerate() { let l = x + 7.0 + i as f32 * 20.0; q.texto(s, F::Icone, ret(l, y, l + 20.0, y + 28.0), *cor, Em::Meio) }
                 x += w;
@@ -448,8 +507,9 @@ impl App {
                 x += w;
                 continue;
             }
-            let (a, b) = (q.d.larg(&c.nome, F::N13), q.d.larg(&c.valor, F::N13));
+            let (a, b) = (if c.icone.is_some() { 17.0 } else { q.d.larg(&c.nome, F::N13) }, q.d.larg(&c.valor, F::N13));
             let ini = x + (w - a - b - 4.0) / 2.0;
+            if let Some((s, cor)) = c.icone { q.texto(s, F::Icone, ret(ini - 2.0, y, ini + 18.0, y + 28.0), cor, Em::Meio) }
             q.texto(&c.nome, F::N13, ret(ini, y + 1.0, ini + a + 2.0, y + 28.0), if c.cheio || q.alfa < 1.0 { AREIA } else { NEVOA }, Em::Esq);
             q.texto(&c.valor, F::N13, ret(ini + a + 4.0, y + 1.0, ini + a + b + 6.0, y + 28.0), AREIA, Em::Esq);
             x += w;
@@ -459,7 +519,7 @@ impl App {
     fn d_alerta(&self, q: &mut Quadro, w: f32) {
         let a = q.d.larg(&self.alerta.titulo, F::N15);
         q.texto(&self.alerta.titulo, F::N15, ret(17.0, 1.0, 20.0 + a, 41.0), AREIA, Em::Esq);
-        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic | TipoAlerta::Extensao => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Limite => Acao::Aba(Vista::Claude), TipoAlerta::Placa(_) | TipoAlerta::Resultado | TipoAlerta::Atualizada => Acao::AvisoOk, TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
+        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou | TipoAlerta::Disco => Acao::Ver, TipoAlerta::Mic | TipoAlerta::Extensao => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Limite | TipoAlerta::Queda => Acao::Aba(Vista::Claude), TipoAlerta::Placa(_) | TipoAlerta::Resultado | TipoAlerta::Atualizada | TipoAlerta::Aqui => Acao::AvisoOk, TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
         let mut fim = w - 6.0;
         for (s, acao, forte) in self.alerta.botoes() {
             let l = q.d.larg(s, F::T13) + 28.0;
@@ -474,7 +534,7 @@ impl App {
 
     fn alt_foco(&self) -> f32 {
         let n = self.cfg.lembretes.len();
-        ABAS + POMO + DURACAO + CAB + n as f32 * LIN + if self.edita.is_some() { EDITA - LIN } else { 0.0 } + if n < LEMBRETES_MAX { LIN } else { 0.0 } + 6.0
+        ABAS + POMO + 2.0 * DURACAO + CAB + n as f32 * LIN + if self.edita.is_some() { EDITA - LIN } else { 0.0 } + if n < LEMBRETES_MAX { LIN } else { 0.0 } + 6.0
     }
 
     /// "− 25 min +". Devolve onde termina.
@@ -514,6 +574,9 @@ impl App {
         self.passo(q, 296.0, m, &format!("{} min", self.cfg.pausa), 62.0, Campo::Pausa);
         y += DURACAO;
         q.caixa(ret(0.0, y - 1.0, LARG, y), LINHA, 1.0);
+        self.d_tela_ligada(q, y);
+        y += DURACAO;
+        q.caixa(ret(0.0, y - 1.0, LARG, y), LINHA, 1.0);
 
         q.texto("Lembretes", F::T12, ret(14.0, y + 7.0, 200.0, y + 29.0), NEVOA, Em::Esq);
         let r = ret(LARG - 160.0, y + 4.0, LARG, y + 32.0);
@@ -543,6 +606,15 @@ impl App {
             q.texto("Novo lembrete", F::T13, ret(42.0, y, 300.0, y + LIN), c, Em::Esq);
             q.zona(r, Acao::LembNovo);
         }
+    }
+
+    fn d_tela_ligada(&self, q: &mut Quadro, y: f32) {
+        let m = y + DURACAO / 2.0;
+        let (texto, acabando) = (self.frase_tela(), self.bateria_no_fim());
+        let mut e = LARG - 14.0;
+        if self.tela_ate.is_some() { e = q.botao(e, m, "Parar", false, Some(Acao::TelaLigada(0))) }
+        else { for (s, h) in [("4 h", 4), ("2 h", 2), ("1 h", 1)] { e = q.botao(e, m, s, false, (!acabando).then_some(Acao::TelaLigada(h))) } }
+        q.texto(&texto, F::T12, ret(14.0, y, e, y + DURACAO), if self.tela_ate.is_some() { AREIA } else { NEVOA }, Em::Esq);
     }
 
     fn d_edita(&self, q: &mut Quadro, y: f32) {
@@ -654,7 +726,7 @@ impl App {
             let ha = if c.limites.is_empty() { String::new() } else if s < 60 { "lido agora".into() } else { format!("lido há {}", tempo(s)) };
             let w = q.d.larg(&ha, F::T12) + 2.0;
             q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 7.0, LARG - 14.0, y + 29.0), NEVOA, Em::Dir);
-            q.texto(&format!("{}: {}{}", crate::limites::rotulo(c.n), c.nome, if folga == Some(n) { ", com mais folga" } else { "" }), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
+            q.texto(&format!("{}: {}{}", crate::limites::rotulo(c.n, self.limites.len() > 1), c.nome, if folga == Some(n) { ", com mais folga" } else { "" }), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
             y += LIM_CAB;
             if c.limites.is_empty() {
                 let abrindo = self.entrando.as_ref() == Some(&c.id);
@@ -697,7 +769,7 @@ impl App {
             q.zona(r, Acao::ClaudeVai(s.n));
             let (icone, cor) = match s.estado { Estado::Trabalha => (TRABALHA, NEVOA), Estado::Espera => (PERGUNTA, ESPUMA), Estado::Fim => (FEITO, if s.novo { ESPUMA } else { NEVOA }), Estado::Erro => (ERRO, ROSA) };
             q.texto(icone, F::Icone, ret(10.0, y, 36.0, y + CLAUDE), cor, Em::Meio);
-            let min = s.desde.elapsed().as_secs() / 60;
+            let min = s.min();
             let ha = if min == 0 { "agora".into() } else if min < 60 { format!("{min} min") } else { format!("{} h", min / 60) };
             let w = q.d.larg(&ha, F::T12) + 2.0;
             q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 6.0, LARG - 14.0, y + 28.0), NEVOA, Em::Dir);
@@ -790,6 +862,7 @@ impl App {
         if self.alt_rede() > 0.0 { self.d_rede(q, y); y += REDE }
         if self.mostra(true, self.i_apps) { self.d_apps(q, y); y += CAB + LIN * 5.0 }
         if self.alt_descanso() > 0.0 { self.d_descanso(q, y); y += DESCANSO }
+        if self.disco.tem_linha() { self.d_disco(q, y); y += WSL_H }
         if self.tem("wsl", true) { self.d_wsl(q, y) }
     }
 
@@ -817,7 +890,9 @@ impl App {
     fn alt_som(&self) -> f32 {
         let abertos = match self.escolhe { Some(true) => self.som.entrada.lista.len(), Some(false) => self.som.saida.lista.len(), None => 0 };
         let linhas = self.linhas_som.len().clamp(1, SOM_MAX) as f32;
-        ABAS + if self.midia.is_some() { MIDIA } else { 0.0 } + PONTA * 2.0 + abertos as f32 * DISP + CAB + linhas * LIN + 6.0 + if self.falta_extensao() || self.abas.antiga() { 42.0 } else { 0.0 }
+        ABAS + if self.midia.is_some() { MIDIA } else { 0.0 } + PONTA * 2.0 + abertos as f32 * DISP + CAB + linhas * LIN + 6.0
+            + if self.som.chamada.is_empty() { 0.0 } else { CHAMADA } + if self.escolhe.is_some() { 0.0 } else { self.brilho.telas.len() as f32 * BRILHO }
+            + if self.falta_extensao() || self.abas.antiga() { 42.0 } else { 0.0 }
     }
 
     /// Ícone de mudo, controle e porcentagem de uma linha.
@@ -833,13 +908,25 @@ impl App {
         q.zona(r, Acao::Mudo(i));
     }
 
+    fn d_brilho(&self, q: &mut Quadro, t: &crate::brilho::Tela, y: f32) {
+        q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
+        let (l, d, b) = (262.0, LARG - 66.0, y + BRILHO);
+        q.texto(SOL, F::Icone, ret(10.0, y, 40.0, b), NEVOA, Em::Meio);
+        q.texto(&format!("Brilho, {}", t.nome), F::T13, ret(42.0, y, 248.0, b), AREIA, Em::Esq);
+        q.barra(l, d, y + BRILHO / 2.0, t.pct / 100.0, false);
+        q.texto(&format!("{:.0}%", t.pct), F::N15, ret(LARG - 60.0, y + 1.0, LARG - 14.0, b + 1.0), AREIA, Em::Dir);
+        q.zona(ret(0.0, y, LARG, b), Acao::Nada);
+        q.zona(ret(l - FOLGA, y, d + FOLGA, b), Acao::Brilho(t.ordem));
+    }
+
     fn d_som(&self, q: &mut Quadro) {
         self.d_midia(q);
         let mut y = if self.midia.is_some() { MIDIA } else { 0.0 };
         for (i, (p, titulo, icones)) in [(&self.som.saida, "Saída", (ALTO, MUDO)), (&self.som.entrada, "Microfone", (MICRO, SEM_MIC))].into_iter().enumerate() {
             let mic = i == 1;
             let aberta = self.escolhe == Some(mic);
-            let r = ret(0.0, y, LARG, y + 38.0);
+            let chamada = if mic && !self.som.chamada.is_empty() { CHAMADA } else { 0.0 };
+            let r = ret(0.0, y, LARG, y + 38.0 + chamada);
             if q.sob(&r) { q.caixa(r, REALCE, q.alfa) }
             q.texto(titulo, F::T12, ret(14.0, y + 2.0, 90.0, y + 38.0), NEVOA, Em::Esq);
             let nome = p.atual.map_or(if self.som_lendo { "Lendo…" } else { "Nenhum dispositivo" }, |n| p.lista[n].nome.as_str());
@@ -851,6 +938,10 @@ impl App {
                 q.zona(r, Acao::Lista(mic));
             }
             y += 38.0;
+            if chamada > 0.0 {
+                q.texto(&format!("A chamada usa: {}", self.som.chamada), F::T12, ret(88.0, y - 8.0, LARG - 14.0, y + CHAMADA - 8.0), ROSA, Em::Esq);
+                y += CHAMADA;
+            }
             if aberta {
                 for (n, d) in p.lista.iter().enumerate() {
                     let r = ret(0.0, y, LARG, y + DISP);
@@ -875,7 +966,14 @@ impl App {
             if q.sob(&r) { q.caixa(r, REALCE, q.alfa) }
             let x = if l.recuo { 38.0 } else { 16.0 };
             self.d_volume(q, n + 2, l.vol, x, y, LIN, (ALTO, MUDO));
-            q.texto(&l.nome, if l.recuo { F::T12 } else { F::T13 }, ret(x + 26.0, y, 248.0, y + LIN), if l.tocando { AREIA } else { NEVOA }, Em::Esq);
+            let f = if l.recuo { F::T12 } else { F::T13 };
+            let mut cor = if l.tocando { AREIA } else { NEVOA };
+            if matches!(l.alvo, crate::som::Alvo::Aba(c, _) if self.abas.leva(c)) {
+                let nome = ret(x + 26.0, y, (x + 26.0 + q.d.larg(&l.nome, f)).min(248.0), y + LIN);
+                if q.sob(&nome) { cor = ESPUMA }
+                q.zona(nome, Acao::AbaVai(n));
+            }
+            q.texto(&l.nome, f, ret(x + 26.0, y, 248.0, y + LIN), cor, Em::Esq);
             y += LIN;
         }
         if self.linhas_som.is_empty() { y += LIN }
@@ -886,6 +984,8 @@ impl App {
             q.redonda(ret(LARG - 5.0, t + k * self.rola as f32, LARG - 2.0, t + k * (self.rola + SOM_MAX) as f32), 1.5, BORDA, 1.0);
         }
         y += 6.0;
+        // Com a lista de aparelhos aberta, a tela ficaria alta demais.
+        if self.escolhe.is_none() { for t in &self.brilho.telas { self.d_brilho(q, t, y); y += BRILHO } }
         if self.falta_extensao() {
             q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
             q.texto("Volume de cada aba do navegador", F::T13, ret(14.0, y + 1.0, 300.0, y + 42.0), AREIA, Em::Esq);
@@ -992,28 +1092,57 @@ impl App {
         }
     }
 
+    /// O disco apertado, e o que dá para fazer com ele.
+    fn d_disco(&self, q: &mut Quadro, y: f32) {
+        let Some(d) = self.disco.medida else { return };
+        q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
+        let (m, dir) = (y + WSL_H / 2.0, LARG - 8.0);
+        let (a, b, e) = match self.disco.etapa {
+            Etapa::Pergunta(gb) => {
+                let e = q.botao(dir, m, "Apagar", true, Some(Acao::DiscoApaga));
+                let e = q.botao(e, m, "Cancelar", false, Some(Acao::DiscoNao));
+                (format!("Apagar até {} GB de sobra do Docker?", crate::disco::gb(gb)), format!("Imagens, bancos e volumes ficam. O {}: não sobe agora", d.letra), e)
+            }
+            Etapa::Medindo => ("Medindo a sobra do Docker…".into(), d.titulo(), q.botao(dir, m, "Aguarde", false, None)),
+            Etapa::Limpando => ("Limpando o Docker…".into(), d.titulo(), q.botao(dir, m, "Aguarde", false, None)),
+            Etapa::Nada => (d.titulo(), d.ocupa("Quase cheio"), match self.docker_pronto() {
+                Some(true) => q.botao(dir, m, "Limpar Docker", false, Some(Acao::DiscoMede)),
+                Some(false) => q.botao(dir, m, "Ver o que ocupa", false, Some(Acao::DiscoVe)),
+                None => dir,
+            }),
+        };
+        q.texto(&a, F::T13, ret(14.0, y + 9.0, e, y + 29.0), AREIA, Em::Esq);
+        // A frase da pergunta usa quase todo o vão até o botão.
+        q.texto(&b, F::T12, ret(14.0, y + 28.0, e + 6.0, y + 47.0), NEVOA, Em::Esq);
+    }
+
     fn d_wsl(&self, q: &mut Quadro, y: f32) {
         q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
         let (m, dir) = (y + WSL_H / 2.0, LARG - 8.0);
+        // Com o disco apertado, ele já tem a própria linha.
+        let resta = self.disco.medida.filter(|_| !self.disco.tem_linha()).map(|d| d.resta());
+        let cai = if self.conf_wsl { o_que_cai(self.claude.no_wsl(), self.servicos_no_wsl()) } else { None };
+        let cor = if cai.is_some() { ROSA } else { NEVOA };
         let distro = self.distro.as_deref().unwrap_or("");
         let (a, b) = if self.conf_wsl {
             let e = q.botao(dir, m, "Parar", true, Some(Acao::WslConfirma));
             q.botao(e, m, "Cancelar", false, Some(Acao::Cancela));
-            ("Parar o WSL?".to_string(), "Fecha terminais e servidores que rodam nele".to_string())
+            ("Parar o WSL?".to_string(), cai.unwrap_or_else(|| "Fecha terminais e servidores que rodam nele".into()))
         } else {
             match &self.wsl {
                 Wsl::Ligado(g) => {
                     let e = q.botao(dir, m, "Parar", false, Some(Acao::WslPara));
                     let e = if *g > 2.0 { q.botao(e, m, "Liberar cache", false, Some(Acao::WslLibera)) } else { e };
-                    ("WSL ligado".into(), frase_wsl(distro, *g, self.wsl_cpu.filter(|_| self.rec == 0), |s| q.d.larg(s, F::T12) <= e.min(310.0) - 14.0))
+                    let (cpu, cabe) = (self.wsl_cpu.filter(|_| self.rec == 0), |s: &str| q.d.larg(s, F::T12) <= e.min(310.0) - 14.0);
+                    ("WSL ligado".into(), com_disco(frase_wsl(distro, *g, cpu, cabe), resta.filter(|_| self.rec != 0), cabe))
                 }
-                Wsl::Parado => { q.botao(dir, m, "Iniciar", false, Some(Acao::WslInicia)); ("WSL parado".into(), format!("{distro}, sem usar memória")) }
+                Wsl::Parado => { q.botao(dir, m, "Iniciar", false, Some(Acao::WslInicia)); ("WSL parado".into(), com_disco(format!("{distro}, sem usar memória"), resta, |s| q.d.larg(s, F::T12) <= 296.0)) }
                 Wsl::Lendo => ("WSL".into(), distro.into()),
                 Wsl::Ocupado(s) => { q.botao(dir, m, "Aguarde", false, None); (s.to_string(), distro.into()) }
             }
         };
         q.texto(&a, F::T13, ret(14.0, y + 9.0, 290.0, y + 29.0), AREIA, Em::Esq);
-        q.texto(&b, F::T12, ret(14.0, y + 28.0, 310.0, y + 47.0), NEVOA, Em::Esq);
+        q.texto(&b, F::T12, ret(14.0, y + 28.0, 310.0, y + 47.0), cor, Em::Esq);
     }
 
     /// Passo a passo para instalar a extensão. Fica aberto enquanto a pessoa mexe no navegador.
@@ -1201,7 +1330,8 @@ impl App {
 
     fn d_editor(&self, q: &mut Quadro) {
         let mut y = self.opcoes(q, 0.0, &[("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
-            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Lembrar o que deixou o PC lento", self.cfg.picos, Acao::Picos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)]);
+            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Lembrar o que deixou o PC lento", self.cfg.picos, Acao::Picos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes),
+            ("Virar uma linha fina quando cobrir uma janela", self.cfg.encolhe, Acao::Encolhe)]);
         for (id, nome, a) in [(ABRIR, "Abrir e fechar a ilha", self.cfg.abrir), (MIC, "Silenciar o microfone", self.cfg.mic), (LIBERA, "Liberar memória", self.cfg.libera)] {
             let m = y + 20.0;
             let s = if self.grava == Some(id) { "Aperte as teclas…".into() } else { a.map_or("Nenhum".into(), |a| a.nome()) };
@@ -1253,6 +1383,13 @@ impl App {
 #[cfg(test)]
 mod testes {
     use super::*;
+    #[test]
+    fn a_linha_da_tela_ligada_cabe() {
+        let d = Desenho::novo(1.0).unwrap();
+        let botao = |s: &str| d.larg(s, F::T12) + 21.0 + 8.0;
+        assert!(d.larg("Até 23:40. Na bateria, o Windows pode apagar antes", F::T12) <= LARG - 28.0 - botao("Parar"));
+        assert!(d.larg("Carregue a bateria para manter a tela ligada", F::T12) <= LARG - 28.0 - botao("1 h") - botao("2 h") - botao("4 h"));
+    }
     /// Mede com as fontes deste PC, sem abrir janela. Não roda sozinho.
     #[test]
     #[ignore]
@@ -1262,5 +1399,22 @@ mod testes {
         println!("LARGURA {} de {}; botão {}", d.larg(s, F::T13), LARG - 28.0, d.larg("Procurar versão nova", F::T12) + 21.0);
         println!("AVISO {}", d.larg("RTX 5070 Ti está falhando", F::N15) + d.larg("Salve tudo e reinicie. Não mexa no cabo", F::T13) + 48.0 + d.larg("Ok", F::T13) + 34.0);
         assert!(d.larg(s, F::T13) <= LARG - 28.0);
+    }
+
+    /// Mede as linhas do disco e do WSL com as fontes deste PC. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn textos_do_disco_cabem() {
+        let d = Desenho::novo(1.0).unwrap();
+        let botoes = |v: &[&str]| LARG - 8.0 - 14.0 - v.iter().map(|s| d.larg(s, F::T12) + 29.0).sum::<f32>();
+        let mut ok = true;
+        for (s, f, cabe) in [
+            ("Apagar até 77 GB de sobra do Docker?", F::T13, botoes(&["Apagar", "Cancelar"])), ("Imagens, bancos e volumes ficam. O C: não sobe agora", F::T12, botoes(&["Apagar", "Cancelar"]) + 6.0),
+            ("Disco C: 81 GB livres de 920", F::T13, botoes(&["Ver o que ocupa"])), ("O WSL ocupa 271 GB", F::T12, botoes(&["Ver o que ocupa"])), ("Medindo a sobra do Docker…", F::T13, botoes(&["Aguarde"])),
+            ("77 GB de sobra apagados. O WSL reusa antes de crescer", F::T12, botoes(&["Ver picos"])),
+            ("Ubuntu, 3,8 GB de memória, restam 120 GB no C:", F::T12, botoes(&["Parar", "Liberar cache"]).min(296.0)), ("Ubuntu, sem usar memória, restam 120 GB no C:", F::T12, 296.0),
+            ("12 conversas do Claude e 10 serviços vão cair", F::T12, 296.0), ("12 conversas do Claude vão parar no meio", F::T12, 296.0),
+        ] { println!("{:.0} de {cabe:.0}: {s}", d.larg(s, f)); ok &= d.larg(s, f) <= cabe }
+        assert!(ok);
     }
 }

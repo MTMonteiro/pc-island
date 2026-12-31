@@ -5,10 +5,13 @@ mod acordado;
 mod atalhos;
 mod atualiza;
 mod avisos;
+mod brilho;
 mod claude;
 mod config;
 mod desenho;
+mod disco;
 mod foco;
+mod guarda;
 mod inicio;
 mod jogo;
 mod json;
@@ -19,6 +22,7 @@ mod monitor;
 mod picos;
 mod posicao;
 mod processos;
+mod recua;
 mod sensores;
 mod servicos;
 mod som;
@@ -54,6 +58,8 @@ pub const HIST: usize = 40;
 pub const CLASSE: &str = if som::SO.is_some() { "PCIslandTeste" } else { "PCIsland" };
 /// Um recado do Claude Code esperando na fila, e o pedido de foto dos testes.
 const WM_RECADO: u32 = WM_APP + 2;
+/// O programa foi aberto de novo: mostra onde a ilha está.
+const WM_AQUI: u32 = WM_APP + 3;
 const WM_FOTO: u32 = WM_APP + 9;
 const T_LEITURA: usize = 1;
 const T_ABRE: usize = 2;
@@ -62,6 +68,7 @@ const T_ALERTA: usize = 4;
 const T_AVISO: usize = 5;
 const T_FORA: usize = 6;
 const T_ABA: usize = 7;
+const T_RECUA: usize = 8;
 const T_PLACAS: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,6 +87,7 @@ pub fn faixa(v: Vista) -> Vec<(Vista, &'static str)> {
     [TELAS, AJUSTES].into_iter().find(|f| f.iter().any(|t| t.0 == v)).unwrap_or(&[]).iter().filter(ha).copied().collect()
 }
 pub enum Wsl { Lendo, Ligado(f32), Parado, Ocupado(&'static str) }
+const PARANDO: &str = "Parando o WSL…";
 /// Em que pé está a busca por uma versão nova.
 pub enum Versao { Nada, Procurando, Nova(atualiza::Nova), Baixando(atualiza::Nova) }
 pub struct Item { pub chave: String, pub nome: String, pub curto: String }
@@ -100,15 +108,21 @@ pub enum TipoAlerta { #[default] Recurso, Memoria, Abas, Liberou, Lembrete(usize
     Placa(bool),
     /// O navegador ainda roda uma extensão que não sabe descansar abas sem perder nada.
     Extensao,
+    /// O disco está quase cheio.
+    Disco,
+    /// O PC caiu ou reiniciou com sessões do Claude no meio do trabalho.
+    Queda,
+    /// Onde a ilha está, para quem abriu o programa e não a viu.
+    Aqui,
     /// O fim de algo que a pessoa pediu numa tela que ela já fechou.
     Resultado }
 impl TipoAlerta {
     /// Quanto o aviso fica na tela, em milissegundos. `None`: até a pessoa responder.
     fn dura(self) -> Option<u32> {
-        Some(match self { Self::Recurso => 6000, Self::Mic => 1800, Self::Abas | Self::Liberou | Self::Atualizada | Self::Resultado => 5000, Self::Claude(_) => 8000, Self::Placa(_) => return None, _ => 12000 })
+        Some(match self { Self::Recurso => 6000, Self::Mic => 1800, Self::Abas | Self::Liberou | Self::Atualizada | Self::Resultado | Self::Aqui => 5000, Self::Claude(_) => 8000, Self::Placa(_) => return None, _ => 12000 })
     }
     /// Avisa uma vez só: sem ninguém no PC, espera a pessoa voltar. O do processador ou o do microfone já não valeriam.
-    fn espera(self) -> bool { matches!(self, Self::Lembrete(_) | Self::FimFoco | Self::FimPausa | Self::Claude(_) | Self::Servico | Self::Limite | Self::Versao | Self::Atualizada | Self::Extensao) }
+    fn espera(self) -> bool { matches!(self, Self::Lembrete(_) | Self::FimFoco | Self::FimPausa | Self::Claude(_) | Self::Servico | Self::Limite | Self::Versao | Self::Atualizada | Self::Extensao | Self::Disco | Self::Queda) }
 }
 /// O aviso que faz a ilha crescer sozinha.
 #[derive(Default)]
@@ -121,7 +135,9 @@ impl Alerta {
             TipoAlerta::Memoria => vec![("Liberar", Acao::Libera, true), ("Ver", Acao::Ver, false)],
             TipoAlerta::Abas | TipoAlerta::Liberou | TipoAlerta::Resultado => vec![],
             TipoAlerta::Lembrete(_) => vec![("Ok", Acao::AvisoOk, true), ("Adiar 5 min", Acao::AvisoAdia, false)],
-            TipoAlerta::Mic | TipoAlerta::Atualizada => vec![],
+            TipoAlerta::Mic | TipoAlerta::Atualizada | TipoAlerta::Aqui => vec![],
+            TipoAlerta::Disco => vec![("Ver", Acao::Ver, true), ("Ok", Acao::AvisoOk, false)],
+            TipoAlerta::Queda => vec![("Ver", Acao::Aba(Vista::Claude), true), ("Ok", Acao::AvisoOk, false)],
             TipoAlerta::Claude(n) => vec![("Abrir", Acao::ClaudeVai(n), true)],
             TipoAlerta::Placa(_) => vec![("Ok", Acao::AvisoOk, true)],
             TipoAlerta::Extensao => vec![("Ver", Acao::Aba(Vista::Som), true), ("Depois", Acao::AvisoOk, false)],
@@ -145,7 +161,9 @@ const ABAS_JA: u32 = 10;
 pub struct Guia { pub navs: Vec<abas::Navegador>, pub qual: usize, pub feito: [bool; 2] }
 
 #[derive(Default)]
-struct Vigia { seguidas: u32, avisado: bool, ultimo: Option<Instant> }
+struct Vigia { seguidas: u32, avisado: bool, ultimo: Option<Instant>,
+    /// O número que fez avisar: até o culpado aparecer, o de agora já pode ter baixado.
+    valor: f32 }
 
 pub struct App {
     des: Desenho, cfg: Config, itens: Vec<Item>, i_apps: usize,
@@ -192,6 +210,12 @@ pub struct App {
     placas: leitura::Ronda, avisos_placa: monitor::Avisos,
     /// Já pediu para recarregar a extensão? Uma vez basta: a tela Som continua dizendo.
     pediu_ext: bool,
+    /// Até quando a pessoa pediu a tela acesa.
+    tela_ate: Option<acordado::Prazo>,
+    disco: disco::Disco,
+    brilho: brilho::Brilho,
+    recua: recua::Recua,
+    guarda: guarda::Guarda,
 }
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
@@ -244,6 +268,11 @@ impl App {
             wsl_cpu: None,
             placas: Default::default(), avisos_placa: Default::default(),
             pediu_ext: false,
+            tela_ate: None,
+            disco: Default::default(),
+            brilho: Default::default(),
+            recua: Default::default(),
+            guarda: Default::default(),
         })
     }
 
@@ -290,6 +319,7 @@ impl App {
         self.claude.olha(&self.frente);
         // O aviso guardado de uma sessão já vista, ali ou por um clique, não tem mais o que dizer.
         self.fila.retain(|a| !matches!(a.tipo, TipoAlerta::Claude(n) if self.claude.acha(n).is_none_or(|s| !s.novo)));
+        if !self.claude.alguma_caiu() { self.fila.retain(|a| a.tipo != TipoAlerta::Queda) }
     }
 
     /// A aba Claude existe se os avisos ou os limites estiverem ligados.
@@ -306,19 +336,73 @@ impl App {
             picos::Passo::Solta => { let _ = self.pede.send(Pedido::SoltaPicos); }
             picos::Passo::Nada => {}
         }
+        if let Some(t) = self.picos.quer_dentro() { let _ = self.pede.send(Pedido::Projetos(if t == picos::Tipo::Cpu { Por::Cpu } else { Por::Mem })); }
         self.grava_picos();
     }
+    /// O que pesava no WSL, para o pico que está acontecendo.
+    fn dentro_do_wsl(&mut self, por: Por, v: Vec<(String, f32)>) { self.picos.chegou_dentro(if por == Por::Mem { picos::Tipo::Memoria } else { picos::Tipo::Cpu }, v) }
     fn grava_picos(&mut self) { if let Some(t) = self.picos.a_gravar() { let _ = self.pede.send(Pedido::GravaPicos(t)); } }
+
+    /// Guarda as sessões do Claude no disco, quando alguma mudou.
+    fn guarda_sessoes(&mut self) {
+        self.claude.vence(limites::hoje());
+        if !std::mem::take(&mut self.claude.mudou) { return }
+        if let Some(t) = self.guarda.a_gravar(self.claude.guarda(), limites::hoje()) { let _ = self.pede.send(Pedido::GravaSessoes(t)); }
+    }
+    /// O que fica no disco quando a ilha fecha.
+    fn fecha(&mut self) {
+        // Um pico em andamento também fica guardado.
+        self.picos.encerra();
+        if let Some(t) = self.picos.a_gravar() { picos::grava(&t) }
+        guarda::grava(&guarda::tudo(self.pomo.guarda(Instant::now()), &self.claude.guarda(), limites::hoje()), true);
+    }
+    /// Continua de onde a ilha parou, com o que ela deixou no disco. `entrou` é a hora em que a pessoa entrou no Windows: se
+    /// foi depois da gravação, o PC reiniciou.
+    fn continua(&mut self, t: &str, entrou: Option<i64>, hoje: i64) {
+        let (guarda, lido) = guarda::separa(t, hoje);
+        self.guarda = guarda;
+        if let Some(l) = lido {
+            let agora = Instant::now();
+            if let Some(p) = l.pomodoro.and_then(|(p, ha)| foco::Pomodoro::volta(p, Duration::from_secs(ha), agora)) { self.pomo = p }
+            let reiniciou = entrou.filter(|e| *e > l.gravado);
+            let (sessoes, paradas) = if self.tem_claude() { claude::Sessoes::volta(&l.sessoes, l.gravado, reiniciou, agora, hoje) } else { Default::default() };
+            self.claude = sessoes;
+            if let Some(r) = reiniciou.filter(|_| paradas > 0) { self.fila.push(Alerta { titulo: guarda::titulo(r, hoje, limites::fuso()), texto: guarda::texto(paradas), tipo: TipoAlerta::Queda }) }
+        }
+        // O que venceu, o pomodoro já devolvido e o aviso que já vai sair não podem voltar na próxima vez.
+        self.claude.mudou = true;
+        self.guarda_sessoes();
+    }
 
     /// Avisa do limite que encheu ou renovou. Também sem leitura nova: é a hora que passa que renova.
     fn vigia_limites(&mut self) {
         if !self.cfg.limites || !self.cfg.limite_avisa { return }
         for r in self.vigia_lim.ve(&self.limites) { self.fila.push(Alerta { titulo: claude::corta(&r.titulo, 44), texto: claude::corta(&r.texto, 60), tipo: TipoAlerta::Limite }) }
     }
-    /// Com uma sessão do Claude trabalhando, o PC não dorme; a não ser que a bateria esteja no fim.
-    fn segura_acordado(&mut self) {
-        let acabando = self.bateria.as_ref().is_some_and(|b| b.pct <= 15 && !b.carregando);
-        self.acordado.ajusta(self.cfg.acordado && !acabando && self.claude.trabalhando() > 0);
+    /// Quem diz se o PC tem bateria é a lista de itens, feita ao abrir: uma leitura que o Windows não soube responder não
+    /// pode ser a última, ou a tela ligada nunca mais saberia que a carga acabou.
+    fn le_bateria(&mut self) { if self.itens.iter().any(|i| i.chave == "bateria") { self.bateria = sensores::bateria() } }
+    /// Pouca bateria e fora da tomada: nada segura o PC nem a tela.
+    fn bateria_no_fim(&self) -> bool { self.bateria.is_some_and(|b| b.pct <= 15 && !b.carregando) }
+    /// Dois motivos, cada um com o seu fim: com uma sessão do Claude trabalhando, o PC não dorme; no prazo que a pessoa
+    /// pediu, a tela também não apaga.
+    fn motivos(&self) -> (bool, bool) { (self.cfg.acordado && !self.bateria_no_fim() && self.claude.trabalhando() > 0, self.tela_ate.is_some()) }
+    fn segura_acordado(&mut self, hwnd: HWND) {
+        if self.tela_ate.is_some_and(|p| p.acabou(Instant::now())) { self.tela_ate = None }
+        if self.bateria_no_fim() && self.tela_ate.take().is_some() { self.avisa(hwnd, format!("{TELA_APAGA}: bateria em {}%", self.bateria.map_or(15, |b| b.pct))) }
+        let (pc, tela) = self.motivos();
+        if cfg!(test) || som::SO.is_some() { return }
+        self.acordado.ajusta(pc, tela);
+    }
+    /// A linha da tela Foco sobre a tela ligada.
+    fn frase_tela(&self) -> String {
+        let na_bateria = self.bateria.is_some_and(|b| !b.carregando);
+        match self.tela_ate {
+            Some(p) if na_bateria => format!("Até {}. Na bateria, o Windows pode apagar antes", p.hora()),
+            Some(p) => format!("Tela ligada até {}", p.hora()),
+            None if self.bateria_no_fim() => "Carregue a bateria para manter a tela ligada".into(),
+            None => "Manter a tela ligada".into(),
+        }
     }
     /// Só lê o que alguém está vendo. Perguntar abre o Claude Code por um ou dois segundos, então é de vez em quando.
     fn le_limites(&mut self) {
@@ -344,13 +428,13 @@ impl App {
 
     /// Um recado do Claude Code.
     fn recado(&mut self, hwnd: HWND, r: &str) {
-        if !self.tem_claude() { return }
+        if !self.tem_claude() || claude::cai_com_o_pc(r, unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) } != 0) { return }
         let mut efeito = claude::Efeito::Nada;
         self.frente.olha(true);
         self.muda_tamanho(|a| { efeito = a.claude.chega(r); a.claude.repara(&a.frente) });
         if efeito == claude::Efeito::Nada { return }
         // Qualquer novidade de uma sessão aposenta o aviso anterior dela.
-        let vale = |a: &Alerta, s: &claude::Sessoes| !matches!(a.tipo, TipoAlerta::Claude(n) if s.acha(n).is_none_or(|s| !s.novo));
+        let vale = |a: &Alerta, s: &claude::Sessoes| !matches!(a.tipo, TipoAlerta::Claude(n) if s.acha(n).is_none_or(|s| !s.novo)) && (a.tipo != TipoAlerta::Queda || s.alguma_caiu());
         self.fila.retain(|a| vale(a, &self.claude));
         if let claude::Efeito::Avisa(n) = efeito {
             self.fila.retain(|a| a.tipo != TipoAlerta::Claude(n));
@@ -410,7 +494,7 @@ impl App {
         atualiza::procura(&self.saida, false);
     }
 
-    fn redesenha(&mut self, hwnd: HWND) { if !self.oculta { let _ = self.pinta(hwnd); } }
+    fn redesenha(&mut self, hwnd: HWND) { if !self.oculta && !self.sumida() { let _ = self.pinta(hwnd); } }
 
     fn pede_lista(&self) { if self.mostra(true, self.i_apps) || self.tem_wsl() { let _ = self.pede.send(Pedido::Lista(self.por())); } }
 
@@ -428,8 +512,10 @@ impl App {
         if v == Vista::Som {
             self.som_lendo = self.som.saida.lista.is_empty();
             let _ = self.pede_som.send(som::Pedido::Abre);
+            self.brilho.abre(&self.saida);
         } else if self.vista == Vista::Som {
             let _ = self.pede_som.send(som::Pedido::Fecha);
+            self.brilho.fecha();
             (self.escolhe, self.rola) = (None, 0);
         }
         // O guia volta de onde parou se a pessoa arrastar a ilha no meio dele.
@@ -438,11 +524,14 @@ impl App {
         self.anim = self.animar.then(|| Anim { de, ini: Instant::now(), troca: !entre_telas });
         self.conf = None;
         self.conf_wsl = false;
+        self.disco.desiste();
         self.conf_serv = None;
         self.conf_video = false;
         self.sob = None;
         if v == Vista::Servicos { self.serv_em = None; self.rola_serv = 0; self.le_servicos() }
         self.le_limites();
+        if v == Vista::Aberta && self.disco.vence(60) { disco::mede(&self.saida) }
+        if v == Vista::Alerta && self.alerta.tipo == TipoAlerta::Disco && !self.cfg.disco_avisado { self.cfg.disco_avisado = true; self.cfg.salva() }
         let abre = v.grande();
         unsafe {
             let _ = KillTimer(Some(hwnd), T_ALERTA);
@@ -475,6 +564,42 @@ impl App {
             self.troca_placas(hwnd);
         }
         self.redesenha(hwnd);
+        self.recolhe(hwnd);
+    }
+
+    /// Escondida pelo gesto? Só a pílula: um aviso que chegue nesse meio tempo aparece normal.
+    fn sumida(&self) -> bool { self.recua.ativo() && self.vista == Vista::Repouso }
+    /// A pessoa passou o mouse com o Ctrl apertado: a pílula sai da frente até o cursor sair do lugar dela.
+    fn sai_da_frente(&mut self, hwnd: HWND) {
+        if self.recua.ativo() && self.recua.escondeu { return }
+        self.recua.comeca(self.lugar(), (desenho::CURVA * self.des.esc).round() as i32);
+        unsafe { SetTimer(Some(hwnd), T_RECUA, recua::OLHA, None); }
+        self.recolhe(hwnd);
+    }
+    /// Esconde ou devolve a janela, conforme o gesto e o que há para mostrar. Abrir a ilha acaba com o gesto.
+    fn recolhe(&mut self, hwnd: HWND) {
+        if self.vista.grande() && self.recua.ativo() { self.recua.larga(); unsafe { let _ = KillTimer(Some(hwnd), T_RECUA); } }
+        let some = self.sumida();
+        if some == std::mem::replace(&mut self.recua.escondeu, some) { return }
+        if some { (self.anim, self.mouse, self.sob) = (None, None, None); unsafe { let _ = KillTimer(Some(hwnd), T_ABRE); } }
+        if self.oculta { return }
+        mostra_janela(hwnd, !some);
+        if !some { unsafe { let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
+    }
+    fn tique_recua(&mut self, hwnd: HWND, cursor: POINT, agora: Instant) {
+        if !self.recua.passo(cursor, agora) { return }
+        unsafe { let _ = KillTimer(Some(hwnd), T_RECUA); }
+        self.redesenha(hwnd);
+        self.recolhe(hwnd);
+    }
+    /// Confere se a pílula está em cima da janela da frente. Com a ilha na mão, quem solta pede para olhar de novo.
+    fn olha_embaixo(&mut self, hwnd: HWND, f: recua::Frente) {
+        if !self.arrasta { self.vira_traco(hwnd, self.cfg.encolhe && recua::cobre(f, &self.lugar(), self.recua.cobre)) }
+    }
+    fn vira_traco(&mut self, hwnd: HWND, sim: bool) {
+        if sim == self.recua.cobre { return }
+        self.muda_tamanho(|a| a.recua.cobre = sim);
+        if self.vista == Vista::Repouso { self.ultima.clear(); self.redesenha(hwnd) }
     }
 
     /// Põe no lugar as placas que chegaram, só com a ilha fechada: aberta, a pessoa clicaria numa coisa e pegaria outra.
@@ -518,10 +643,14 @@ impl App {
     fn tique(&mut self, hwnd: HWND) {
         self.tique_foco(hwnd);
         self.olha_a_frente();
+        self.guarda_sessoes();
         self.procura_versao();
         self.le_servicos();
         self.le_limites();
-        self.segura_acordado();
+        self.olha_o_disco();
+        self.segura_acordado(hwnd);
+        // Nos primeiros segundos ainda não se sabe se há uma chamada, e os navegadores estão se ligando à ilha.
+        if self.vez > 5 && self.uso == Default::default() { self.abas.renova() }
         if self.vez % 15 == 0 { self.vigia_limites() }
         // Só depois de uns minutos aberta esta versão provou que funciona, e a anterior deixa de fazer falta.
         if self.limpa_em.is_some_and(|t| Instant::now() >= t) { self.limpa_em = None; std::thread::spawn(atualiza::limpa); }
@@ -539,7 +668,7 @@ impl App {
             if cheia != self.oculta {
                 self.oculta = cheia;
                 unsafe {
-                    mostra_janela(hwnd, !cheia);
+                    mostra_janela(hwnd, !cheia && !self.sumida());
                     if !cheia { let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
                 }
                 self.ultima.clear();
@@ -547,9 +676,12 @@ impl App {
             if cheia {
                 // Num jogo, nada é redesenhado; só a memória continua vigiada, de tempos em tempos.
                 self.vez = self.vez.wrapping_add(1);
+                // Numa apresentação ou num filme na bateria, é daqui que a ilha sabe que ela está acabando.
+                if self.vez % 15 == 0 && self.motivos() != (false, false) { self.le_bateria() }
                 if self.libera.is_some() || self.vez % 5 == 0 { self.tot.le(); self.olha_os_picos(); self.abas_sozinhas(); self.fim_libera(hwnd) }
                 return;
             }
+            if self.cfg.encolhe { self.olha_embaixo(hwnd, recua::frente()) }
             // Avisos que venceram com a ilha aberta, durante um jogo ou com o PC bloqueado esperam até aqui.
             if !self.fila.is_empty() && !self.jogando() && !self.arrasta && !jogo::ninguem() { self.alerta = self.fila.remove(0); return self.vai(hwnd, Vista::Alerta) }
         }
@@ -574,7 +706,7 @@ impl App {
         self.olha_os_picos();
         // Em repouso, só redesenha se algum número mudou.
         if self.tem("rede", abre) { self.taxa = self.rede.le() }
-        if self.bateria.is_some() && (abre || self.vez % 15 == 0) { self.bateria = sensores::bateria() }
+        if abre || self.vez % 15 == 0 { self.le_bateria() }
         if self.vista == Vista::Aberta { self.conta_abas() }
         let agora = if abre { String::new() } else { self.assinatura() };
         if abre || agora != self.ultima { self.ultima = agora; self.redesenha(hwnd) }
@@ -594,6 +726,7 @@ impl App {
                 if i == 1 && self.cfg.abas_auto && self.abas.pode_descansar() && self.auto_em.is_none_or(|t| t.elapsed().as_secs() < 60) { continue }
                 g.avisado = true;
                 g.ultimo = Some(Instant::now());
+                g.valor = v;
                 let _ = self.pede.send(Pedido::Alerta(if i == 0 { Por::Cpu } else { Por::Mem }));
             }
         }
@@ -611,18 +744,31 @@ impl App {
                     // Com uma confirmação na tela a lista fica parada, para o clique não cair em outro app.
                     if por == self.por() && self.conf.is_none() { self.linhas = linhas; self.lendo = false }
                 }
-                Evento::Alerta { por, culpado } => {
-                    if self.vista != Vista::Repouso || self.oculta { continue }
+                Evento::Alerta { por, culpado, dentro } => {
+                    let resto = frase_dentro(&culpado, por, &dentro);
+                    self.dentro_do_wsl(por, dentro);
                     let i = if por == Por::Cpu { 0 } else { 1 };
+                    if self.vista != Vista::Repouso || self.oculta {
+                        // Atrás de outro aviso ou de um jogo, ninguém o viu: se continuar cheio, avisa depois.
+                        if !abre { (self.vigia[i].avisado, self.vigia[i].ultimo) = (false, None) }
+                        continue;
+                    }
                     self.rec = i;
                     self.alerta = Alerta { tipo: if i == 1 { TipoAlerta::Memoria } else { TipoAlerta::Recurso }, titulo:
-                        format!("{} em {:.0}%", self.itens[i].nome, self.valor(i)),
-                        texto: frase_culpado(culpado, por),
+                        format!("{} em {:.0}%", self.itens[i].nome, self.valor(i).max(self.vigia[i].valor)),
+                        texto: frase_culpado(culpado, por) + &resto,
                     };
                     self.vai(hwnd, Vista::Alerta);
                 }
                 Evento::Wsl(w) => self.ajusta_wsl(w),
-                Evento::WslFim(w, s) => { self.wsl = Wsl::Parado; self.ajusta_wsl(w); self.avisa(hwnd, s) }
+                Evento::WslFim(w, s) => {
+                    self.wsl = Wsl::Parado;
+                    if w.is_none() { self.claude.parou_o_wsl(); self.disco.desiste() }
+                    self.ajusta_wsl(w);
+                    self.avisa(hwnd, s)
+                }
+                // A leitura só vem quando algo muda: perdida num arrasto, a linha da chamada ficaria errada depois de soltar.
+                Evento::Som(s) if matches!(self.apertou, Some(Acao::Pct(_))) => self.muda_tamanho(|a| a.som.chamada = s.chamada),
                 // Durante um arrasto vale o que está sob o dedo, não a leitura que acabou de chegar.
                 Evento::Som(_) | Evento::Abas if matches!(self.apertou, Some(Acao::Pct(_))) => {}
                 Evento::Som(s) => { self.som_lendo = false; self.muda_tamanho(|a| { a.som = s; a.refaz_som() }) }
@@ -647,7 +793,7 @@ impl App {
                     if ok || !liga {
                         self.cfg.claude = if liga { std::env::current_exe().map_or(String::new(), |e| e.display().to_string()) } else { String::new() };
                         self.cfg.salva();
-                        if !liga { self.claude = Default::default() }
+                        if !liga { self.claude.esquece(); self.fila.retain(|a| a.tipo != TipoAlerta::Queda) }
                         self.aba_claude();
                     }
                     if !refez { self.avisa(hwnd, if texto.is_empty() { if liga { "Ligado nas sessões do Claude Code" } else { "Avisos do Claude Code desligados" }.into() } else { texto }) }
@@ -679,6 +825,9 @@ impl App {
                     if abre { self.avisa(hwnd, m.into()) } else { self.fila.push(Alerta { titulo: "A ilha não atualizou".into(), texto: m.into(), tipo: TipoAlerta::Versao }) }
                 }
                 Evento::Picos(v) => self.picos.amostra(&v, limites::hoje()),
+                Evento::Projetos(por, v) => self.dentro_do_wsl(por, v),
+                Evento::Disco(n) => self.chegou_disco(hwnd, n),
+                Evento::Brilho(n) => self.chegou_brilho(n),
                 Evento::Midia(m) => self.muda_tamanho(|a| a.midia = m),
                 Evento::Uso(u) => {
                     if u.mic.is_some() && self.uso.mic.is_none() { let _ = self.pede_som.send(som::Pedido::LeMic); }
@@ -698,6 +847,53 @@ impl App {
             self.redesenha(hwnd);
         }
     }
+    /// De tempos em tempos mede o disco, numa thread, e, com ele apertado e à vista, pergunta se há um Docker. Nunca liga o WSL.
+    fn olha_o_disco(&mut self) {
+        if self.disco.vence(600) { disco::mede(&self.saida) }
+        if self.vista == Vista::Aberta && self.disco.tem_linha() && matches!(self.wsl, Wsl::Ligado(_)) && self.disco.vence_docker() { disco::tem_docker(&self.saida) }
+    }
+    fn chegou_disco(&mut self, hwnd: HWND, n: disco::Noticia) {
+        use disco::{Etapa, Noticia};
+        match n {
+            Noticia::Medida(m) => { self.muda_tamanho(|a| a.disco.medida = Some(m)); self.avisa_do_disco(m) }
+            Noticia::Docker(tem) => self.disco.docker = Some(tem),
+            Noticia::Sobra(r) => {
+                self.muda_tamanho(|a| a.disco.etapa = Etapa::Nada);
+                let parou = matches!(self.wsl, Wsl::Parado | Wsl::Ocupado(PARANDO));
+                match r {
+                    // Quem saiu da tela, ou foi parar o WSL, desistiu.
+                    Ok(gb) if self.vista == Vista::Aberta && !self.conf_wsl && !parou => (self.disco.etapa, self.perguntou) = (Etapa::Pergunta(gb), Some(Instant::now())),
+                    Err(m) if !parou => self.avisa(hwnd, m.into()),
+                    _ => {}
+                }
+            }
+            Noticia::Limpou(s) => { self.muda_tamanho(|a| a.disco.etapa = Etapa::Nada); self.avisa(hwnd, s) }
+        }
+    }
+    /// Avisa uma vez que o disco está no fim. Só volta a avisar depois de o espaço ter voltado, mesmo que a ilha feche. Conta
+    /// como avisado quando aparece na tela: quem desliga o PC com o aviso ainda na fila o recebe da próxima vez.
+    fn avisa_do_disco(&mut self, m: disco::Medida) {
+        let Some(acaba) = m.acaba().filter(|a| !a || !self.cfg.disco_avisado) else { return };
+        self.fila.retain(|a| a.tipo != TipoAlerta::Disco);
+        if !acaba && std::mem::take(&mut self.cfg.disco_avisado) { self.cfg.salva() }
+        if acaba { self.fila.push(Alerta { titulo: m.aviso(), texto: m.ocupa("O disco está quase cheio"), tipo: TipoAlerta::Disco }) }
+    }
+    /// Dá para limpar o Docker agora? `None` enquanto não se sabe, para o botão não trocar debaixo do mouse.
+    fn docker_pronto(&self) -> Option<bool> {
+        match &self.wsl { _ if !self.tem_wsl() => Some(false), Wsl::Ligado(_) => self.disco.docker, Wsl::Parado => Some(false), _ => None }
+    }
+    fn servicos_no_wsl(&self) -> usize { self.servicos.v.iter().filter(|s| self.cfg.servicos && s.meu && s.lado == servicos::Lado::Wsl).count() }
+    /// A lista pode ser de minutos atrás: quem vai parar o WSL precisa da de agora.
+    fn rele_servicos(&mut self) {
+        if cfg!(test) || !self.cfg.servicos || self.serv_lendo { return }
+        (self.serv_em, self.serv_lendo) = (Some(Instant::now()), true);
+        servicos::le(&self.saida);
+    }
+
+    fn chegou_brilho(&mut self, n: brilho::Noticia) { self.muda_tamanho(|a| a.brilho.chegou(n)) }
+    /// Um monitor entrou, saiu ou mudou para HDR com a tela Som aberta: procura de novo quem responde.
+    fn refaz_brilho(&mut self) { if self.vista == Vista::Som { self.muda_tamanho(|a| a.brilho.abre(&a.saida)) } }
+
     fn ajusta_wsl(&mut self, w: Option<f32>) { if !matches!(self.wsl, Wsl::Ocupado(_)) { self.wsl = w.map_or(Wsl::Parado, Wsl::Ligado) } }
     /// Uma mensagem curta. Nem toda tela tem lugar para ela, e em Uso a pergunta de encerrar um app ocupa esse lugar: aí, ou
     /// com a ilha fechada, vira um aviso e aparece ao fechar.
@@ -727,6 +923,10 @@ impl App {
     fn clica(&mut self, hwnd: HWND, a: Acao) {
         match a {
             Acao::Confirma | Acao::WslConfirma | Acao::ServConfirma | Acao::VideoSim if avisos::cedo_demais(self.perguntou.map(|t| t.elapsed()), unsafe { GetDoubleClickTime() }) => return,
+            Acao::DiscoApaga if avisos::cedo_demais(self.perguntou.map(|t| t.elapsed()), unsafe { GetDoubleClickTime() }) => return,
+            // "Parar" e "4 h" nascem um no lugar do outro: um clique duplo desfaria o que o primeiro fez.
+            Acao::TelaLigada(_) if avisos::cedo_demais(self.perguntou.map(|t| t.elapsed()), unsafe { GetDoubleClickTime() }) => return,
+            Acao::TelaLigada(_) => self.perguntou = Some(Instant::now()),
             Acao::Encerrar(_) | Acao::WslPara | Acao::ServPara(..) | Acao::Video => self.perguntou = Some(Instant::now()),
             _ => {}
         }
@@ -875,6 +1075,8 @@ impl App {
             },
             Acao::LembApaga => { self.muda_tamanho(|a| { if let Some(i) = a.edita { a.cfg.lembretes[i].texto.clear() } a.fim_edicao() }); self.devolve_teclado() }
             Acao::LembFim => { self.muda_tamanho(|a| a.fim_edicao()); self.devolve_teclado() }
+            // Um toque na tela, ou um clique antes de a ilha abrir sozinha, também é para abrir.
+            Acao::AvisoOk if self.alerta.tipo == TipoAlerta::Aqui => return self.vai(hwnd, Vista::Aberta),
             Acao::AvisoOk => { if matches!(self.alerta.tipo, TipoAlerta::Placa(_)) { let t = self.alerta.titulo.clone(); self.avisos_placa.ok(&t, Instant::now()); self.tira_da_fila(&t) } return self.vai(hwnd, Vista::Repouso) }
             Acao::AvisoAdia => {
                 if let TipoAlerta::Lembrete(i) = self.alerta.tipo { if let Some(c) = self.contas.get_mut(i) { c.adia(Instant::now()) } }
@@ -893,8 +1095,8 @@ impl App {
                 encerra(&self.saida, l);
             },
             Acao::Cancela => { self.conf = None; self.conf_wsl = false }
-            Acao::WslPara => { self.conf_wsl = true; self.conf = None }
-            Acao::WslConfirma => { self.conf_wsl = false; self.wsl = Wsl::Ocupado("Parando o WSL…"); wsl_para(&self.saida) }
+            Acao::WslPara => { self.conf_wsl = true; self.conf = None; self.disco.desiste(); self.rele_servicos() }
+            Acao::WslConfirma => { self.conf_wsl = false; self.wsl = Wsl::Ocupado(PARANDO); wsl_para(&self.saida) }
             Acao::WslInicia => { self.wsl = Wsl::Ocupado("Iniciando o WSL…"); wsl_inicia(&self.saida) }
             Acao::WslLibera => { self.wsl = Wsl::Ocupado("Liberando o cache…"); wsl_libera(&self.saida) }
             Acao::Marca(aberta, i) => {
@@ -923,6 +1125,34 @@ impl App {
                 self.acha_tela();
                 self.cfg.salva();
             }
+            Acao::AbaVai(n) => if let Some(&Alvo::Aba(c, id)) = self.linhas_som.get(n).map(|l| &l.alvo) {
+                self.abas.vai(c, id);
+                self.antes = HWND::default(); // o teclado fica com o navegador
+                return self.vai(hwnd, Vista::Repouso)
+            },
+            Acao::DiscoMede => { self.conf_wsl = false; self.disco.etapa = disco::Etapa::Medindo; disco::mede_sobra(&self.saida) }
+            // Só depois da pergunta na tela.
+            Acao::DiscoApaga => if matches!(self.disco.etapa, disco::Etapa::Pergunta(_)) { self.disco.etapa = disco::Etapa::Limpando; disco::limpa(&self.saida) },
+            Acao::DiscoNao => self.disco.desiste(),
+            Acao::DiscoVe => {
+                if !cfg!(test) && som::SO.is_none() { unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), w!("ms-settings:storagesense"), None, None, SW_SHOWNORMAL); } }
+                self.antes = HWND::default(); // o teclado fica com a tela do Windows
+                return self.vai(hwnd, Vista::Repouso)
+            }
+            Acao::TelaLigada(h) => {
+                let t = unsafe { GetLocalTime() };
+                // Ligada de novo, o aviso de que ela ia apagar, ainda na fila, seria mentira.
+                if h > 0 { self.fila.retain(|a| !a.titulo.starts_with(TELA_APAGA)) }
+                self.tela_ate = (h > 0).then(|| acordado::Prazo::novo(h as u32, Instant::now(), t.wHour as u32 * 60 + t.wMinute as u32));
+                self.segura_acordado(hwnd);
+            }
+            Acao::Encolhe => {
+                self.cfg.encolhe = !self.cfg.encolhe;
+                self.recua.vigia(hwnd, self.cfg.encolhe);
+                self.olha_embaixo(hwnd, recua::frente());
+                self.cfg.salva();
+            }
+            Acao::Brilho(_) => {}
             Acao::Desliza(_) | Acao::Pct(_) | Acao::Nada => {}
         }
         self.redesenha(hwnd);
@@ -945,6 +1175,8 @@ impl App {
             while let Some(i) = abas.iter().position(|(n, _)| *n == a.nome || format!("{n} Browser") == a.nome) { l.extend(abas.remove(i).1.into_iter().map(|a| aba(a, true))) }
         }
         l.extend(abas.into_iter().flat_map(|(_, v)| v).map(|a| aba(a, false)));
+        // A linha mudou de dono entre apertar e soltar: o clique levaria a uma aba que a pessoa não escolheu.
+        if let Some(Acao::AbaVai(n)) = self.apertou { if self.linhas_som.get(n).map(|l| &l.alvo) != l.get(n).map(|l| &l.alvo) { self.apertou = Some(Acao::Nada) } }
         self.linhas_som = l;
         self.rola = self.rola.min(self.linhas_som.len().saturating_sub(desenho::SOM_MAX));
     }
@@ -995,6 +1227,14 @@ impl App {
         if l.para_jogo { if ganho >= 0.1 { self.fila.push(Alerta { titulo: format!("{titulo} para o jogo"), texto, tipo: TipoAlerta::Liberou }) } return }
         if self.vista.grande() { self.avisa(hwnd, if texto.is_empty() { titulo } else { format!("{titulo}: {texto}") }); self.redesenha(hwnd) }
         else { self.mostra_ja(hwnd, Alerta { titulo, texto, tipo: TipoAlerta::Liberou }) }
+    }
+
+    /// Abriram o programa de novo. Com a ilha aberta não há o que mostrar: ela já está à vista.
+    fn aqui(&mut self, hwnd: HWND) {
+        if self.vista.grande() || self.arrasta { return }
+        // O da primeira abertura ainda pode estar na fila: diria a mesma coisa duas vezes.
+        self.fila.retain(|a| a.tipo != TipoAlerta::Aqui);
+        self.mostra_ja(hwnd, aviso_aqui());
     }
 
     /// Mostra um aviso na hora, mesmo por cima de um jogo: só para o que a pessoa acabou de pedir.
@@ -1232,6 +1472,11 @@ impl App {
         self.poe_pct(i, (m.0 - r.left - FOLGA) / (r.right - r.left - 2.0 * FOLGA) * 100.0);
     }
 
+    fn puxa_brilho(&mut self, i: usize) {
+        let (Some(m), Some((r, _))) = (self.mouse, self.zonas.iter().find(|z| z.1 == Acao::Brilho(i))) else { return };
+        self.brilho.poe(i, (m.0 - r.left - FOLGA) / (r.right - r.left - 2.0 * FOLGA) * 100.0);
+    }
+
     /// Troca de tela só de passar o mouse. A ilha abre com o cursor já na faixa, então primeiro ele precisa
     /// andar um pouco por ela, ou sair e voltar; e parar um instante, para não trocar quem só está de passagem.
     fn passa_na_aba(&mut self, hwnd: HWND, lp: LPARAM, aba: Option<Vista>) {
@@ -1262,6 +1507,7 @@ impl App {
         }
         if self.vista != Vista::Som { return }
         match self.zona().map(|z| self.zonas[z].1) {
+            Some(Acao::Brilho(i)) => self.brilho.roda(i, passos),
             Some(Acao::Pct(i)) if i < 2 || self.linhas_som.len() <= desenho::SOM_MAX => if let Some((_, v)) = self.canal(i) { self.poe_pct(i, v.pct + passos * 4.0) },
             _ => {
                 let fim = self.linhas_som.len().saturating_sub(desenho::SOM_MAX) as f32;
@@ -1290,11 +1536,15 @@ impl App {
         let Some(ini) = self.pressionou else { return };
         if !self.arrasta {
             let longe = 6.0 * self.des.esc;
-            if matches!(self.apertou, Some(Acao::Desliza(_) | Acao::Pct(_) | Acao::Nada)) || ((p.x - ini.x) as f32).hypot((p.y - ini.y) as f32) < longe { return }
+            if matches!(self.apertou, Some(Acao::Brilho(_))) { return }
+            if matches!(self.apertou, Some(Acao::Desliza(_) | Acao::Pct(_) | Acao::Nada | Acao::AbaVai(_))) || ((p.x - ini.x) as f32).hypot((p.y - ini.y) as f32) < longe { return }
             self.arrasta = true;
             self.apertou = None;
+            // Pegar na ilha acaba com o gesto do Ctrl: senão ela some da mão.
+            if self.recua.ativo() { self.recua.larga(); unsafe { let _ = KillTimer(Some(hwnd), T_RECUA); } }
             // Encolhe na hora: arrastar a pílula mostra onde ela vai ficar.
             self.larga_aviso(hwnd, Vista::Repouso);
+            self.recua.cobre = false;
             self.anim = None;
             unsafe { let _ = LoadCursorW(None, IDC_SIZEALL).map(|c| SetCursor(Some(c))); }
         }
@@ -1308,11 +1558,12 @@ impl App {
     fn solta(&mut self) {
         self.pressionou = None;
         self.apertou = None;
-        if std::mem::take(&mut self.arrasta) { self.cfg.salva() }
+        if std::mem::take(&mut self.arrasta) { self.cfg.salva(); if self.cfg.encolhe { recua::confere() } }
     }
 
-    /// Passar o mouse abre a ilha? Um aviso não some por isso; o do processador leva a quem está pesando.
-    fn abre_com_o_mouse(&self) -> bool { self.vista == Vista::Repouso || self.vista == Vista::Alerta && self.alerta.tipo == TipoAlerta::Recurso }
+    /// Passar o mouse abre a ilha? Um aviso não some por isso; o do processador leva a quem está pesando, e o que mostra
+    /// onde a ilha está convida a fazer exatamente isso.
+    fn abre_com_o_mouse(&self) -> bool { self.vista == Vista::Repouso || self.vista == Vista::Alerta && matches!(self.alerta.tipo, TipoAlerta::Recurso | TipoAlerta::Aqui) }
 
     fn move_mouse(&mut self, hwnd: HWND, lp: LPARAM) {
         let e = self.des.esc;
@@ -1325,9 +1576,10 @@ impl App {
                 // Com o mouse em cima, o aviso foi visto.
                 if self.vista == Vista::Alerta { let _ = KillTimer(Some(hwnd), T_ALERTA); self.espera = Default::default() }
                 // Um toque de atraso evita abrir quando o mouse só passa por cima.
-                if self.pressionou.is_none() && self.abre_com_o_mouse() { SetTimer(Some(hwnd), T_ABRE, 110, None); }
+                if self.pressionou.is_none() && self.abre_com_o_mouse() { SetTimer(Some(hwnd), T_ABRE, if self.recua.cobre && self.vista == Vista::Repouso { recua::ABRE } else { 110 }, None); }
             }
         }
+        if let Some(Acao::Brilho(i)) = self.apertou { self.puxa_brilho(i); return self.redesenha(hwnd) }
         match self.apertou { Some(Acao::Desliza(a)) => { self.desliza(a); return self.redesenha(hwnd) } Some(Acao::Pct(i)) => { self.puxa(i); return self.redesenha(hwnd) } _ => {} }
         if matches!(self.vista, Vista::Repouso | Vista::Alerta) { return }
         let z = self.zona();
@@ -1338,6 +1590,15 @@ impl App {
         if marca != self.sob { self.sob = marca; self.redesenha(hwnd) }
     }
 }
+
+const TELA_APAGA: &str = "A tela volta a apagar";
+fn aviso_aqui() -> Alerta { Alerta { titulo: "A ilha fica aqui".into(), texto: "Passe o mouse para abrir".into(), tipo: TipoAlerta::Aqui } }
+/// O que dizer ao abrir. Quem acabou de atualizar já conhece a ilha, mesmo sem nunca ter gravado uma preferência.
+fn ao_abrir(trocou: bool, primeira: bool) -> Vec<Alerta> {
+    if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else if primeira { vec![aviso_aqui()] } else { Vec::new() }
+}
+/// Já havia uma ilha aberta: pede que ela apareça.
+fn chama_a_primeira() { unsafe { if let Ok(h) = FindWindowW(&HSTRING::from(CLASSE), None) { let _ = PostMessageW(Some(h), WM_AQUI, WPARAM(0), LPARAM(0)); } } }
 
 /// A ilha de teste existe, mas nunca aparece.
 fn mostra_janela(hwnd: HWND, sim: bool) { if som::SO.is_none() { unsafe { let _ = ShowWindow(hwnd, if sim { SW_SHOWNOACTIVATE } else { SW_HIDE }); } } }
@@ -1362,6 +1623,7 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             T_ABRE => { let _ = KillTimer(Some(hwnd), T_ABRE); if a.mouse.is_some() && a.pressionou.is_none() && a.abre_com_o_mouse() { a.vai(hwnd, if a.vista == Vista::Alerta { Vista::Aberta } else { a.ultima_vista }) } }
             T_FECHA => { let _ = KillTimer(Some(hwnd), T_FECHA); if a.mouse.is_none() && TELAS.iter().any(|t| t.0 == a.vista) && !a.fixa && !a.digitando { a.vai(hwnd, Vista::Repouso) } }
             T_ALERTA => a.fim_do_aviso(hwnd),
+            T_RECUA => { let mut p = POINT { x: i32::MIN, y: i32::MIN }; let _ = GetCursorPos(&mut p); a.tique_recua(hwnd, p, Instant::now()) }
             T_ABA => { let _ = KillTimer(Some(hwnd), T_ABA); if let (Some(v), true, true, false) = (a.aba_sob, a.mouse.is_some(), a.pressionou.is_none(), a.digitando) { a.vai(hwnd, v) } }
             // Com a leitura anterior ainda presa no driver, o próprio relógio tenta de novo daqui a pouco.
             T_PLACAS => if a.placas.comeca(Instant::now()) {
@@ -1384,8 +1646,14 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return LRESULT(1);
         }
         WM_RECADO => { let v = RECADOS.with(|f| f.take()); com(|a| for r in &v { a.recado(hwnd, r) }); }
+        WM_AQUI => { com(|a| a.aqui(hwnd)); }
         WM_FOTO if som::SO.is_some() => { com(|a| a.des.fotografa()); }
-        WM_MOUSEMOVE => { let p = na_tela(hwnd, lp); com(|a| { a.move_mouse(hwnd, lp); a.arrasta(hwnd, p) }); }
+        WM_MOUSEMOVE => { let p = na_tela(hwnd, lp); com(|a| {
+            if a.sumida() || a.vista == Vista::Repouso && a.pressionou.is_none() && recua::gesto(wp.0) { return a.sai_da_frente(hwnd) }
+            a.move_mouse(hwnd, lp);
+            a.arrasta(hwnd, p)
+        }); }
+        recua::WM_EMBAIXO => { com(|a| a.olha_embaixo(hwnd, recua::frente())); }
         WM_MOUSELEAVE => { com(|a| {
             if a.fixa { return }
             let _ = KillTimer(Some(hwnd), T_ABA);
@@ -1403,6 +1671,7 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let _ = KillTimer(Some(hwnd), T_ABRE);
                 a.move_mouse(hwnd, lp);
                 a.apertou = a.zona().map(|z| a.zonas[z].1);
+                if let Some(Acao::Brilho(i)) = a.apertou { a.puxa_brilho(i); a.redesenha(hwnd) }
                 match a.apertou { Some(Acao::Desliza(x)) => { a.desliza(x); a.redesenha(hwnd) } Some(Acao::Pct(i)) => { a.puxa(i); a.redesenha(hwnd) } _ => {} }
             });
             SetCapture(hwnd);
@@ -1433,10 +1702,15 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         // Clicou em outra janela no meio da escrita: guarda o que foi escrito e volta a fechar sozinha.
         WM_KILLFOCUS => { com(|a| if a.grava.is_some() { a.antes = HWND::default(); a.fim_grava(hwnd); a.redesenha(hwnd) } else if a.digitando { a.muda_tamanho(|a| a.fim_edicao()); a.antes = HWND::default(); a.redesenha(hwnd); if a.mouse.is_none() { SetTimer(Some(hwnd), T_FECHA, 280, None); } }); }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => { com(|a| if !a.arrasta { a.acha_tela(); a.redesenha(hwnd) }); }
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+            if msg == WM_DISPLAYCHANGE { com(|a| a.refaz_brilho()); }
+            com(|a| if !a.arrasta { a.acha_tela(); a.redesenha(hwnd) });
+        }
         // Algo entrou no PC ou saiu dele (DBT_DEVNODES_CHANGED): pode ter sido uma placa de vídeo.
         WM_DEVICECHANGE if wp.0 == 7 => { SetTimer(Some(hwnd), T_PLACAS, leitura::Ronda::ESPERA, None); com(|a| a.placas.mexeu()); }
         WM_DESTROY => PostQuitMessage(0),
+        // O Windows vai desligar e não espera o fim do programa.
+        WM_ENDSESSION if wp.0 != 0 => { com(App::fecha); config::termina() }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
@@ -1450,6 +1724,8 @@ pub fn confere() -> bool {
         let (itens, _) = leitura::itens(&leitura::gpus().unwrap_or_default(), true, true);
         let cfg = Config::le(&itens);
         let _ = (picos::Picos::le(), posicao::acha(&cfg.pos));
+        let (hoje, guardado) = (limites::hoje(), guarda::le());
+        if let Some(l) = guarda::separa(&guardado, hoje).1 { claude::Sessoes::volta(&l.sessoes, l.gravado, guarda::entrou(), Instant::now(), hoje); }
         let _ = tx.send(Desenho::novo(1.0).is_ok());
     });
     rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
@@ -1457,8 +1733,7 @@ pub fn confere() -> bool {
 
 /// Solta os objetos de desenho aqui: depois do `main`, as bibliotecas do Windows já estão sendo descarregadas.
 fn fim() -> Result<()> {
-    // Um pico em andamento também fica guardado.
-    if let Some(mut a) = APP.take() { a.picos.encerra(); if let Some(t) = a.picos.a_gravar() { picos::grava(&t) } }
+    if let Some(mut a) = APP.take() { a.fecha() }
     config::termina();
     Ok(())
 }
@@ -1468,9 +1743,10 @@ fn main() -> Result<()> {
     if abas::eh_ponte(&args) { abas::ponte(); return Ok(()) }
     if claude::eh_gancho(&args) { claude::gancho(&args); return Ok(()) }
     if let Some(c) = atualiza::no_comeco(&args) { std::process::exit(c) }
+    let trocou = args.get(1).is_some_and(|a| a == "--troca");
     unsafe {
         let _um = CreateMutexW(None, false, &HSTRING::from(format!("Local\\{CLASSE}")))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS { return Ok(()) }
+        if GetLastError() == ERROR_ALREADY_EXISTS { if !trocou { chama_a_primeira() } return Ok(()) }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(None)?;
         let classe = HSTRING::from(CLASSE);
@@ -1496,24 +1772,28 @@ fn main() -> Result<()> {
         let pede_midia = midia::inicia(move |m| if som::SO.is_none() { s1.manda(Evento::Midia(m)) });
         // Nos testes, um uso de mentira: não dá para ligar o microfone de quem está no PC.
         if som::SO.is_some() { s2.manda(Evento::Uso(sensores::Uso { mic: Some("Google Chrome".into()), camera: Some("Google Chrome".into()) })) } else { sensores::vigia_uso(move |u| s2.manda(Evento::Uso(u))) }
+        let primeira = config::primeira_vez();
         let mut cfg = Config::le(&itens);
-        if cfg.placas_novas(&gpus.iter().map(|g| (g.chave(), g.dedicada)).collect::<Vec<_>>()) { cfg.salva() }
+        // Gravado já na primeira vez, o arquivo é o que impede as boas-vindas de se repetirem.
+        if cfg.placas_novas(&gpus.iter().map(|g| (g.chave(), g.dedicada)).collect::<Vec<_>>()) || primeira { cfg.salva() }
         COM_CLAUDE.store(!cfg.claude.is_empty() || cfg.limites, Relaxed);
         COM_SERVICOS.store(cfg.servicos, Relaxed);
         // O programa mudou de pasta: os ganchos ainda chamam o lugar antigo.
         if !cfg.claude.is_empty() && std::env::current_exe().is_ok_and(|e| !e.display().to_string().eq_ignore_ascii_case(&cfg.claude)) { claude::muda(&saida, true) }
-        let trocou = args.get(1).is_some_and(|a| a == "--troca");
         let mut a = App {
             animar: anima.as_bool(), fixa: args.iter().any(|a| a == "--fixa"),
-            fila: if trocou { vec![Alerta { titulo: "PC Island atualizada".into(), texto: format!("Versão {}", atualiza::VERSAO), tipo: TipoAlerta::Atualizada }] } else { Vec::new() },
+            fila: ao_abrir(trocou, primeira),
             limpa_em: som::SO.is_none().then(|| Instant::now() + Duration::from_secs(180)),
             ..App::nova(cfg, (itens, i_apps), gpus, distro, bateria, Fora { pede, chega, saida, pede_som, pede_midia, abas })?
         };
         // Desligado numa versão antiga, ou logo antes de a ilha fechar: a lista ainda pode estar no disco.
         if !a.cfg.picos { a.picos.esquece(); a.grava_picos() }
+        let guardado = guarda::le();
+        if !guardado.is_empty() { a.continua(&guardado, guarda::entrou(), limites::hoje()) }
         a.tot.le();
         a.esconde_da_captura(hwnd);
         a.liga_atalhos(hwnd);
+        a.recua.vigia(hwnd, a.cfg.encolhe);
         a.pinta(hwnd)?;
         APP.set(Some(a));
         mostra_janela(hwnd, true);
@@ -1673,6 +1953,51 @@ mod testes {
     }
 
     #[test]
+    fn o_alerta_e_o_pico_dizem_o_que_pesou_no_wsl() {
+        let chega = |a: &mut App, por, v: f32, dentro: &[(&str, f32)]| {
+            a.vai(H, Vista::Repouso);
+            a.saida.manda(Evento::Alerta { por, culpado: Some(("WSL".into(), v)), dentro: dentro.iter().map(|d| (d.0.into(), d.1)).collect() });
+            a.eventos(H);
+            (a.vista, a.alerta.texto.clone())
+        };
+        let mut a = ilha();
+        assert_eq!(chega(&mut a, Por::Cpu, 54.0, &[("loja", 60.0)]), (Vista::Alerta, "WSL usa 54%, mais em loja".into()));
+        assert_eq!(chega(&mut a, Por::Cpu, 54.0, &[]), (Vista::Alerta, "WSL usa 54%".into()), "o WSL não respondeu a tempo");
+        assert_eq!(chega(&mut a, Por::Mem, 12.6, &[("cache", 9.1)]), (Vista::Alerta, "WSL usa 12,6 GB, 9 são cache".into()));
+
+        // Um pico de verdade, com a resposta chegando pela fila da ilha.
+        let t = limites::hoje() - 60;
+        for i in 0..16 { if a.picos.tique(99.0, 50.0, t + i * 2) == picos::Passo::Amostra { a.picos.amostra(&[("WSL".into(), 64.0, 9.0)], t + i * 2) } }
+        assert_eq!(a.picos.quer_dentro(), Some(picos::Tipo::Cpu));
+        a.saida.manda(Evento::Projetos(Por::Cpu, vec![("loja".into(), 60.0), ("painel".into(), 32.0)]));
+        a.eventos(H);
+        assert_eq!(a.picos.lista()[0].detalhe(), "WSL (loja e painel), 64%");
+    }
+
+    #[test]
+    fn o_alerta_que_esperou_o_wsl_nao_mente_nem_some() {
+        let alerta = |a: &mut App| { a.saida.manda(Evento::Alerta { por: Por::Cpu, culpado: Some(("WSL".into(), 54.0)), dentro: vec![] }); a.eventos(H) };
+        let cheio = || { let mut a = ilha(); a.tot.cpu = 97.0; for _ in 0..10 { a.vigia() } assert!(a.vigia[0].avisado); a };
+        // Nos 2 s da pergunta, o processador já baixou: o título continua com o número que fez avisar.
+        let mut a = cheio();
+        a.tot.cpu = 35.0;
+        alerta(&mut a);
+        assert_eq!((a.vista, a.alerta.titulo.as_str()), (Vista::Alerta, "CPU em 97%"));
+        // Nesse meio tempo entrou outro aviso: este fica para depois, e não para daqui a 10 minutos.
+        let mut a = cheio();
+        a.alerta = aviso("loja terminou", TipoAlerta::Placa(true));
+        a.vai(H, Vista::Alerta);
+        alerta(&mut a);
+        assert_eq!(a.alerta.titulo, "loja terminou");
+        assert!(!a.vigia[0].avisado, "o aviso não saiu");
+        a.vai(H, Vista::Repouso);
+        a.vigia();
+        assert!(a.vigia[0].avisado, "pergunta de novo");
+        alerta(&mut a);
+        assert_eq!(a.alerta.titulo, "CPU em 97%");
+    }
+
+    #[test]
     fn o_lembrete_que_sai_nao_leva_o_aviso_dos_outros() {
         let mut a = ilha();
         a.vai(H, Vista::Foco);
@@ -1695,6 +2020,79 @@ mod testes {
     }
 
     #[test]
+    fn a_tela_ligada_soma_com_o_claude_e_para_sozinha() {
+        let bat = |pct, carregando| Some(sensores::Bateria { pct, carregando, resta_min: None });
+        let mut a = ilha();
+        a.vai(H, Vista::Foco);
+        assert_eq!((a.motivos(), a.frase_tela().as_str()), ((false, false), "Manter a tela ligada"));
+        let clica = |a: &mut App, h| { a.perguntou = None; a.clica(H, Acao::TelaLigada(h)) };
+        clica(&mut a, 2);
+        a.clica(H, Acao::TelaLigada(0));
+        assert!(a.motivos() == (false, true) && a.frase_tela().starts_with("Tela ligada até "), "o segundo clique de um clique duplo não para");
+        a.cfg.acordado = true;
+        a.recado(H, &["UserPromptSubmit", "a", "loja", "cli", "", "", "", "", "", ""].join("\u{1f}"));
+        assert_eq!(a.motivos(), (true, true));
+        clica(&mut a, 0);
+        assert_eq!(a.motivos(), (true, false), "parar a tela não solta o Claude");
+        // O prazo que venceu acaba sem dizer nada: a pessoa sabia a hora.
+        a.tela_ate = Some(acordado::Prazo::novo(0, Instant::now(), 0));
+        a.segura_acordado(H);
+        assert_eq!((a.motivos(), a.fila.len()), ((true, false), 0));
+        clica(&mut a, 1);
+        a.bateria = bat(15, true);
+        a.segura_acordado(H);
+        assert!(a.motivos() == (true, true) && a.frase_tela().starts_with("Tela ligada até "), "na tomada, a carga não importa");
+        a.bateria = bat(16, false);
+        a.segura_acordado(H);
+        assert!(a.motivos() == (true, true) && a.frase_tela().ends_with(". Na bateria, o Windows pode apagar antes"));
+        a.bateria = bat(15, false);
+        for _ in 0..2 { a.segura_acordado(H) }
+        assert_eq!((a.motivos(), avisos(&a)), ((false, false), (None, vec!["A tela volta a apagar: bateria em 15%"])), "avisa uma vez");
+        assert_eq!(a.frase_tela(), "Carregue a bateria para manter a tela ligada");
+        // De volta à tomada e ligada outra vez, com o aviso ainda na fila.
+        a.bateria = bat(15, true);
+        clica(&mut a, 4);
+        assert_eq!((a.motivos(), avisos(&a)), ((true, true), (None, vec![])), "o aviso antigo já não é verdade");
+    }
+
+    #[test]
+    fn uma_leitura_que_falhou_nao_e_a_ultima_da_bateria() {
+        let mut a = ilha();
+        a.le_bateria();
+        assert!(a.bateria.is_none(), "num PC sem bateria, nada é lido");
+        (a.itens, a.i_apps) = leitura::itens(&[], false, true);
+        a.le_bateria();
+        assert_eq!(a.bateria.is_some(), sensores::bateria().is_some());
+    }
+
+    #[test]
+    fn abrir_de_novo_mostra_onde_a_ilha_esta() {
+        let chama = |a: App| { APP.set(Some(a)); unsafe { janela(H, WM_AQUI, WPARAM(0), LPARAM(0)); } APP.take().unwrap() };
+        let mut a = chama(ilha());
+        assert_eq!((avisos(&a), a.alerta.texto.as_str()), ((Some("A ilha fica aqui"), vec![]), "Passe o mouse para abrir"));
+        // O mouse abre, como o aviso promete.
+        a.move_mouse(H, LPARAM(5 | 5 << 16));
+        APP.set(Some(a));
+        unsafe { janela(H, WM_TIMER, WPARAM(T_ABRE), LPARAM(0)); }
+        let a = chama(APP.take().unwrap());
+        assert_eq!((a.vista, a.fila.len()), (Vista::Aberta, 0), "já aberta, fica como está");
+        // Um lembrete na tela não se perde, e abrir muitas vezes não empilha avisos.
+        let a = chama(chama(na_ilha(aviso("Remédio", TipoAlerta::Lembrete(0)))));
+        assert_eq!(avisos(&a), (Some("A ilha fica aqui"), vec!["Remédio"]));
+        // Clicar ou tocar no aviso também abre.
+        let mut a = chama(ilha());
+        a.clica(H, Acao::AvisoOk);
+        assert_eq!(a.vista, Vista::Aberta);
+        // Aberto duas vezes seguidas na primeira vez: um aviso só.
+        let mut a = ilha();
+        a.fila = ao_abrir(false, true);
+        assert_eq!(avisos(&chama(a)), (Some("A ilha fica aqui"), vec![]));
+        // Na primeira abertura de todas ele aparece sozinho, menos logo depois de uma atualização.
+        let tipos = |trocou, primeira| ao_abrir(trocou, primeira).iter().map(|a| a.tipo).collect::<Vec<_>>();
+        assert_eq!([tipos(false, true), tipos(false, false), tipos(true, true)], [vec![TipoAlerta::Aqui], vec![], vec![TipoAlerta::Atualizada]]);
+    }
+
+    #[test]
     fn a_extensao_antiga_pede_para_recarregar_uma_vez() {
         let chega = |a: &mut App| { for _ in 0..2 { a.saida.manda(Evento::Abas) } a.eventos(H); a.fila.len() };
         for (versoes, n) in [(&["1.5"][..], 1), (&["1.6"], 0), (&["1.5", "1.6"], 0), (&[], 0)] {
@@ -1707,6 +2105,263 @@ mod testes {
         }
     }
 
+    /// Uma ilha com WSL ligado e o disco com tantos GB livres de 920.
+    fn com_wsl(livre: f32) -> App {
+        let mut a = ilha();
+        a.distro = Some("Ubuntu".into());
+        (a.itens, a.i_apps) = leitura::itens(&[], true, false);
+        a.cfg.aberta.push("wsl".into());
+        a.wsl = Wsl::Ligado(3.8);
+        a.chegou_disco(H, medida(livre));
+        a
+    }
+    fn medida(livre: f32) -> disco::Noticia { disco::Noticia::Medida(disco::Medida { letra: 'C', livre, total: 920.0, wsl: Some(271.0) }) }
+    /// Espera a resposta de uma ação de mentira.
+    fn ate(a: &mut App, pronto: impl Fn(&App) -> bool) { for _ in 0..60 { a.eventos(H); if pronto(a) { return } std::thread::sleep(Duration::from_millis(50)) } panic!("não respondeu") }
+
+    #[test]
+    fn o_disco_apertado_ganha_uma_linha_e_avisa_uma_vez() {
+        let mut a = com_wsl(120.0);
+        let alta = |a: &App| a.tam(Vista::Aberta).1;
+        let normal = alta(&a);
+        a.chegou_disco(H, medida(81.0));
+        assert_eq!((alta(&a) - normal, a.fila.len()), (56.0, 0));
+        // Enquanto espera a vez, ele acompanha o disco e ainda não conta como dado: o PC pode desligar antes.
+        for (livre, n) in [(45.0, 1), (40.0, 1), (48.0, 1), (120.0, 0), (44.0, 1)] {
+            a.chegou_disco(H, medida(livre));
+            assert_eq!((a.fila.len(), a.cfg.disco_avisado), (n, false), "{livre}");
+        }
+        assert_eq!((a.fila[0].titulo.as_str(), a.fila[0].texto.as_str()), ("Restam 44 GB no disco C:", "O WSL ocupa 271 GB"));
+        a.alerta = a.fila.remove(0);
+        a.vai(H, Vista::Alerta);
+        assert!(a.cfg.disco_avisado, "apareceu");
+        for (livre, n, avisado) in [(43.0, 0, true), (48.0, 0, true), (120.0, 0, false), (42.0, 1, false)] {
+            a.chegou_disco(H, medida(livre));
+            assert_eq!((a.fila.len(), a.cfg.disco_avisado), (n, avisado), "depois de visto, {livre}");
+        }
+        // Coberto por outro aviso, o que voltou para a fila não some na medida seguinte.
+        a.cfg.disco_avisado = true;
+        a.chegou_disco(H, medida(41.0));
+        assert_eq!(a.fila.len(), 1);
+        // Guardado nas preferências: a ilha que abre de novo não repete.
+        let mut b = com_wsl(120.0);
+        b.cfg.disco_avisado = true;
+        b.chegou_disco(H, medida(47.0));
+        assert!(b.fila.is_empty());
+    }
+
+    #[test]
+    fn limpar_o_docker_mede_pergunta_e_so_entao_apaga() {
+        use disco::Etapa;
+        let mut a = com_wsl(81.0);
+        assert_eq!(a.docker_pronto(), None, "ainda não perguntou");
+        a.chegou_disco(H, disco::Noticia::Docker(true));
+        assert_eq!(a.docker_pronto(), Some(true));
+        a.vai(H, Vista::Aberta);
+        // Sem a pergunta na tela, apagar não faz nada.
+        a.clica(H, Acao::DiscoApaga);
+        assert_eq!(a.disco.etapa, Etapa::Nada);
+        a.clica(H, Acao::DiscoMede);
+        ate(&mut a, |a| a.disco.etapa == Etapa::Pergunta(77.0));
+        a.clica(H, Acao::DiscoApaga);
+        assert_eq!(a.disco.etapa, Etapa::Pergunta(77.0), "o segundo clique de um clique duplo");
+        a.clica(H, Acao::DiscoNao);
+        assert_eq!(a.disco.etapa, Etapa::Nada);
+        (a.disco.etapa, a.perguntou) = (Etapa::Pergunta(77.0), Some(Instant::now() - Duration::from_secs(5)));
+        a.clica(H, Acao::DiscoApaga);
+        assert_eq!(a.disco.etapa, Etapa::Limpando);
+        ate(&mut a, |a| a.disco.etapa == Etapa::Nada);
+        assert_eq!(a.fila.iter().map(|f| f.titulo.as_str()).chain([a.aviso.as_str()]).find(|s| !s.is_empty()), Some("77 GB de sobra apagados. O WSL reusa antes de crescer"));
+        // Sair da tela desiste da pergunta, e a que chega tarde não aparece.
+        a.disco.etapa = Etapa::Pergunta(77.0);
+        a.vai(H, Vista::Repouso);
+        assert_eq!(a.disco.etapa, Etapa::Nada);
+        a.chegou_disco(H, disco::Noticia::Sobra(Ok(77.0)));
+        assert_eq!(a.disco.etapa, Etapa::Nada);
+        // Quem foi parar o WSL no meio da medida não ganha uma segunda pergunta, nem a que sobra depois de ele parar.
+        a.vai(H, Vista::Aberta);
+        a.clica(H, Acao::WslPara);
+        a.chegou_disco(H, disco::Noticia::Sobra(Ok(77.0)));
+        assert_eq!((a.disco.etapa, a.conf_wsl), (Etapa::Nada, true));
+        // Confirmada a parada, também não; mas liberar o cache no meio não desiste da limpeza.
+        for (faz, pergunta) in [(PARANDO, false), ("Liberando o cache…", true)] {
+            (a.conf_wsl, a.wsl, a.aviso) = (false, Wsl::Ocupado(faz), String::new());
+            a.chegou_disco(H, disco::Noticia::Sobra(Ok(77.0)));
+            assert_eq!(a.disco.etapa == Etapa::Pergunta(77.0), pergunta, "{faz}");
+            a.chegou_disco(H, disco::Noticia::Sobra(Err("não deu")));
+            assert_eq!(a.aviso == "não deu", pergunta, "{faz}");
+        }
+        a.wsl = Wsl::Ligado(3.8);
+        (a.conf_wsl, a.disco.etapa) = (false, Etapa::Pergunta(77.0));
+        a.saida.manda(Evento::WslFim(None, "WSL parado".into()));
+        ate(&mut a, |a| matches!(a.wsl, Wsl::Parado));
+        assert_eq!(a.disco.etapa, Etapa::Nada);
+        a.chegou_disco(H, disco::Noticia::Sobra(Ok(77.0)));
+        assert_eq!(a.disco.etapa, Etapa::Nada);
+        assert_eq!(a.docker_pronto(), Some(false), "parado, só ver o que ocupa");
+    }
+
+    #[test]
+    fn parar_o_wsl_conta_o_que_cai_e_marca_as_conversas() {
+        let mut a = com_wsl(120.0);
+        let r = |id: &str, wsl: &str| ["UserPromptSubmit", id, "loja", "cli", "", "", "", "", "", "", wsl].join("\u{1f}");
+        for (id, wsl) in [("a", "1"), ("b", "")] { a.recado(H, &r(id, wsl)) }
+        a.vai(H, Vista::Aberta);
+        a.clica(H, Acao::WslPara);
+        assert_eq!(o_que_cai(a.claude.no_wsl(), a.servicos_no_wsl()).as_deref(), Some("1 conversa do Claude vai parar no meio"));
+        a.perguntou = None;
+        a.clica(H, Acao::WslConfirma);
+        ate(&mut a, |a| matches!(a.wsl, Wsl::Parado));
+        assert_eq!(a.claude.v.iter().map(|s| s.linha()).collect::<Vec<_>>(), ["Parou junto com o WSL", "Trabalhando"]);
+        assert_eq!(a.claude.novas(), 0);
+    }
+
+    #[test]
+    fn a_queda_avisa_uma_vez_e_a_conversa_que_volta_aposenta_o_aviso() {
+        let hoje = limites::hoje();
+        let linha = |estado: &str, id: &str| format!("{estado}\t0\t{0}\t{0}\t{0}\tterminal\t{id}\tloja\t\n", hoje - 700);
+        let arquivo = |n: usize| format!("gravado\t{}\npomodoro\tfoco\t2\t900\t1\t1\n{}{}", hoje - 600, linha("fim", "z"), ["a", "b", "c"][..n].iter().map(|i| linha("trabalha", i)).collect::<String>());
+        let abre = |n, entrou| { let mut a = ilha(); a.continua(&arquivo(n), entrou, hoje); a };
+        // Só a ilha fechou.
+        let a = abre(1, Some(hoje - 9000));
+        assert_eq!((avisos(&a), a.claude.trabalhando(), a.claude.v.len(), a.pomo.andou()), ((None, vec![]), 1, 2, false));
+        // Sem saber a hora da entrada, não inventa uma queda.
+        assert_eq!(avisos(&abre(1, None)), (None, vec![]));
+        assert_eq!(avisos(&abre(0, Some(hoje - 60))), (None, vec![]), "ninguém estava no meio");
+        assert_eq!(abre(3, Some(hoje - 60)).fila[0].texto, "3 conversas do Claude pararam no meio");
+        let mut a = abre(1, Some(hoje - 60));
+        let titulo = guarda::titulo(hoje - 60, hoje, limites::fuso());
+        assert_eq!((avisos(&a), a.fila[0].texto.as_str(), a.claude.trabalhando()), ((None, vec![titulo.as_str()]), "1 conversa do Claude parou no meio", 0));
+        a.alerta = a.fila.remove(0);
+        a.vai(H, Vista::Alerta);
+        assert_eq!(a.alerta.botoes().iter().map(|b| (b.0, b.1)).collect::<Vec<_>>(), [("Ver", Acao::Aba(Vista::Claude)), ("Ok", Acao::AvisoOk)]);
+        a.recado(H, &["UserPromptSubmit", "a", "loja", "cli", "", "", "", "", "", ""].join("\u{1f}"));
+        assert_eq!((avisos(&a), a.claude.trabalhando()), ((None, vec![]), 1));
+        // Já vista na aba, a conversa não precisa mais do aviso que esperava; e desligar os avisos leva o dele.
+        let mut a = abre(1, Some(hoje - 60));
+        a.clica(H, Acao::ClaudeVai(a.claude.v.iter().find(|s| s.caiu).unwrap().n));
+        a.cfg.jogo = false;
+        a.olha_a_frente();
+        assert_eq!(avisos(&a), (None, vec![]));
+        let mut a = abre(1, Some(hoje - 60));
+        a.saida.manda(Evento::ClaudeMudou { liga: false, ok: true, texto: String::new() });
+        a.eventos(H);
+        assert!(!a.fila.iter().any(|a| a.tipo == TipoAlerta::Queda));
+        // Com os avisos desligados, nada volta, e o arquivo sai do disco.
+        let mut a = ilha();
+        let (pede, chega) = std::sync::mpsc::channel();
+        (a.pede, a.cfg.claude) = (pede, String::new());
+        a.continua(&arquivo(1), Some(hoje - 60), hoje);
+        assert!(a.claude.v.is_empty() && a.fila.is_empty() && matches!(chega.try_recv(), Ok(Pedido::GravaSessoes(t)) if t.is_empty()));
+    }
+
+    #[test]
+    fn as_sessoes_vao_para_o_disco_so_quando_mudam() {
+        let mut a = ilha();
+        let (pede, chega) = std::sync::mpsc::channel();
+        a.pede = pede;
+        let gravou = |a: &mut App| { a.guarda_sessoes(); chega.try_iter().filter_map(|p| if let Pedido::GravaSessoes(t) = p { Some(t) } else { None }).collect::<Vec<_>>() };
+        assert!(gravou(&mut a).is_empty());
+        a.recado(H, &["UserPromptSubmit", "a", "loja", "cli", "", "", "", "", "", ""].join("\u{1f}"));
+        let t = gravou(&mut a);
+        assert!(t.len() == 1 && t[0].starts_with("gravado\t") && t[0].contains("\ntrabalha\t0\t"), "{t:?}");
+        assert!(gravou(&mut a).is_empty(), "parada, não escreve");
+        a.saida.manda(Evento::ClaudeMudou { liga: false, ok: true, texto: String::new() });
+        a.eventos(H);
+        assert_eq!(gravou(&mut a), [""], "desligar apaga o arquivo");
+    }
+
+    /// O brilho na tela Som, com o monitor de exemplo: a roda e o arrasto mudam, a lista de aparelhos esconde, sair solta.
+    #[test]
+    fn o_brilho_do_monitor_na_tela_som() {
+        let mut a = ilha();
+        let vazia = a.tam(Vista::Som).1;
+        a.vai(H, Vista::Som);
+        a.eventos(H);
+        assert_eq!((a.brilho.telas.len(), a.brilho.pct(0)), (1, Some(60.0)));
+        assert!(a.tam(Vista::Som).1 > vazia);
+        let r = a.zonas.iter().find(|z| z.1 == Acao::Brilho(0)).expect("a linha não apareceu").0;
+        let em = |a: &mut App, f: f32| a.mouse = Some((r.left + FOLGA + (r.right - r.left - 2.0 * FOLGA) * f, (r.top + r.bottom) / 2.0));
+        em(&mut a, 0.5);
+        a.roda(H, 1.0);
+        assert_eq!(a.brilho.pct(0), Some(64.0));
+        for (f, p) in [(0.25, 25.0), (-1.0, 5.0), (2.0, 100.0)] { em(&mut a, f); a.puxa_brilho(0); assert_eq!(a.brilho.pct(0), Some(p)) }
+        // Um arrasto na barra não leva a ilha junto.
+        (a.apertou, a.pressionou) = (Some(Acao::Brilho(0)), Some(POINT { x: 0, y: 0 }));
+        a.arrasta(H, POINT { x: 300, y: 0 });
+        assert!(!a.arrasta);
+        a.solta();
+        a.escolhe = Some(true);
+        a.redesenha(H);
+        assert!(!a.zonas.iter().any(|z| z.1 == Acao::Brilho(0)));
+        assert_eq!(a.tam(Vista::Som).1, vazia);
+        // Mudou alguma tela do PC: o que valia antes sai na hora, e a lista vem de novo.
+        a.escolhe = None;
+        a.refaz_brilho();
+        assert!(a.brilho.telas.is_empty());
+        a.eventos(H);
+        assert_eq!(a.brilho.pct(0), Some(60.0));
+        a.vai(H, Vista::Foco);
+        assert!(a.brilho.telas.is_empty());
+        a.refaz_brilho();
+        a.eventos(H);
+        assert!(a.brilho.telas.is_empty(), "fora da tela Som não fala com monitor nenhum");
+        // Uma resposta que chega com a tela já fechada não vale.
+        a.vai(H, Vista::Som);
+        a.vai(H, Vista::Foco);
+        a.eventos(H);
+        assert!(a.brilho.telas.is_empty());
+    }
+
+    /// A chamada começa e acaba com a pessoa segurando uma barra de volume.
+    #[test]
+    fn o_microfone_da_chamada_nao_se_perde_num_arrasto() {
+        let mut a = ilha();
+        a.vai(H, Vista::Som);
+        a.eventos(H);
+        let (alta, vol) = (a.tam(Vista::Som).1, a.som.saida.vol);
+        for (chamada, sobra) in [("Fone", 18.0), ("", 0.0)] {
+            a.apertou = Some(Acao::Pct(0));
+            a.saida.manda(Evento::Som(som::Estado { chamada: chamada.into(), saida: som::Ponta { vol: Volume { pct: 1.0, mudo: true }, ..Default::default() }, ..Default::default() }));
+            a.eventos(H);
+            assert_eq!((a.som.chamada.as_str(), a.tam(Vista::Som).1 - alta), (chamada, sobra));
+            assert_eq!(a.som.saida.vol, vol, "a barra continua com quem a segura");
+        }
+    }
+
+    #[test]
+    fn o_nome_da_aba_leva_ate_ela() {
+        let nomes = |a: &App| a.zonas.iter().filter_map(|(r, z)| if let Acao::AbaVai(n) = z { Some((*n, r.right)) } else { None }).collect::<Vec<_>>();
+        let linha = |nome: &str, alvo| LinhaSom { nome: nome.into(), vol: Volume { pct: 100.0, mudo: false }, alvo, recuo: false, tocando: true };
+        let mut a = ilha();
+        a.abas = abas::Abas::com(&["1.6", "1.7"]);
+        a.vai(H, Vista::Som);
+        a.linhas_som = vec![linha("Navegador", Alvo::App("Navegador".into())), linha("Antiga", Alvo::Aba(0, 7)), linha("Oi", Alvo::Aba(1, 8)), linha(&"Um título bem comprido ".repeat(5), Alvo::Aba(1, 9))];
+        a.redesenha(H);
+        let z = nomes(&a);
+        assert_eq!(z.iter().map(|z| z.0).collect::<Vec<_>>(), [2, 3], "programas e extensão antiga ficam como estão");
+        assert!(z[0].1 < 80.0 && (240.0..=258.0).contains(&z[1].1), "só em cima do nome: {z:?}");
+        a.antes = HWND(1 as _);
+        a.clica(H, Acao::AbaVai(0));
+        a.clica(H, Acao::AbaVai(9));
+        assert_eq!(a.vista, Vista::Som);
+        a.clica(H, Acao::AbaVai(2));
+        assert_eq!((a.vista, a.antes), (Vista::Repouso, HWND::default()));
+    }
+
+    #[test]
+    fn a_lista_que_muda_no_meio_do_clique_nao_leva_a_outra_aba() {
+        let mut a = ilha();
+        let poe = |a: &mut App, ids: &[i64]| { a.abas = abas::Abas::com_abas("1.7", ids); a.refaz_som() };
+        a.vai(H, Vista::Som);
+        poe(&mut a, &[7, 8]);
+        a.apertou = Some(Acao::AbaVai(1));
+        poe(&mut a, &[7, 8, 9]);
+        assert_eq!(a.apertou, Some(Acao::AbaVai(1)), "a mesma aba na mesma linha");
+        poe(&mut a, &[8, 9]);
+        assert_eq!(a.apertou, Some(Acao::Nada), "ali agora está a 9");
+    }
+
     #[test]
     fn liberar_memoria_conta_que_o_wsl_nao_respondeu() {
         let mut a = ilha();
@@ -1714,5 +2369,199 @@ mod testes {
         assert_eq!(fim(0.0, None), (TRAVADO.into(), String::new()));
         assert_eq!(fim(0.0, Some(true)), ("Não havia o que liberar".into(), String::new()));
         assert_eq!([fim(1e4, None).1, fim(1e4, Some(true)).1, fim(1e4, Some(false)).1], ["3 apps parados, o WSL não respondeu", "3 apps parados, cache do WSL", "3 apps parados"]);
+    }
+
+    fn com_contas(v: &[Option<f32>], em_pe: bool) -> App {
+        let mut a = ilha();
+        (a.cfg.limites, a.cfg.repouso, a.limites) = (true, ["limites".to_string()].into(), v.iter().enumerate().map(|(n, p)| limites::conta_de_teste(n, *p)).collect());
+        if em_pe { a.cfg.pos = Some(posicao::Pos { monitor: String::new(), fx: 0.0, fy: 0.3 }) }
+        a
+    }
+    fn recado_de(id: &str, evento: &str, tipo: &str) -> String { [evento, id, "loja", "cli", "", "", "", tipo, "texto", ""].join("\u{1f}") }
+    const EM_CIMA: LPARAM = LPARAM(5 | 5 << 16);
+    const TELA: recua::Frente = recua::Frente::Janela(RECT { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX });
+
+    #[test]
+    fn as_contas_do_claude_ocupam_uma_celula_so() {
+        let diz = |v: &[Option<f32>], em_pe| com_contas(v, em_pe).assinatura().split(';').nth(1).unwrap().trim_end_matches("[]None").to_string();
+        // Depois do processador, que está sempre lá: nome, valor, nível e se está no limite.
+        assert_eq!(diz(&[Some(42.0)], false), "Claude4242false");
+        assert_eq!(diz(&[Some(42.0), Some(87.0)], false), "Claude42 | 8787false");
+        assert_eq!(diz(&[Some(95.0), Some(12.0)], false), "Claude95 | 1295true", "o alerta é o da pior");
+        assert_eq!(diz(&[Some(42.0), Some(87.0), Some(3.0)], false), "Claude8787false");
+        assert_eq!(diz(&[Some(42.0), Some(87.0)], true), "Claude8787false", "em pé");
+        assert_eq!(diz(&[Some(42.0), None, Some(87.0)], false), "Claude8787false", "com uma de três fora do login, dois números não diriam de quem são");
+        // Só uma tem números: o nome diz qual.
+        assert_eq!([diz(&[Some(42.0), None], false), diz(&[None, Some(42.0)], false), diz(&[None, Some(42.0)], true)], ["Claude 14242false", "Claude 24242false", "Claude4242false"]);
+        assert_eq!(com_contas(&[Some(42.0), Some(87.0)], false).tam_pilula(false).0, com_contas(&[Some(1.0), Some(9.0)], false).tam_pilula(false).0, "a pílula não treme com os números");
+    }
+
+    #[test]
+    fn o_icone_do_aviso_e_o_do_mais_importante() {
+        let mut a = ilha();
+        let tem = |a: &App, i: &str| a.assinatura().contains(&format!("{i:?}"));
+        let (pergunta, erro, feito) = ("\u{E9CE}", "\u{E7BA}", "\u{E73E}");
+        assert!(!tem(&a, feito));
+        a.recado(H, &recado_de("a", "Stop", ""));
+        assert!(tem(&a, feito));
+        a.recado(H, &recado_de("b", "StopFailure", "rate_limit"));
+        assert!(tem(&a, erro) && !tem(&a, feito));
+        a.recado(H, &recado_de("c", "Notification", "permission_prompt"));
+        assert!(tem(&a, pergunta) && !tem(&a, erro) && a.claude.novas() == 3);
+        a.recado(H, &recado_de("c", "UserPromptSubmit", ""));
+        assert!(tem(&a, erro), "respondida, sobra o erro");
+    }
+
+    /// Um aviso aparece com a pílula escondida pelo Ctrl, e a pessoa o arrasta: a ilha segue a mão, e o gesto acaba ali.
+    #[test]
+    fn arrastar_um_aviso_acaba_com_o_gesto() {
+        let mut a = ilha();
+        a.sai_da_frente(H);
+        assert!(a.sumida());
+        let l = a.lugar();
+        a.alerta = aviso("x", TipoAlerta::Lembrete(0));
+        a.vai(H, Vista::Alerta);
+        a.pressionou = Some(POINT { x: l.left + 5, y: l.top + 5 });
+        a.arrasta(H, POINT { x: l.left + 45, y: l.top + 25 });
+        assert!(a.arrasta && !a.sumida() && !a.recua.ativo() && a.fila.len() == 1);
+    }
+
+    #[test]
+    fn com_ctrl_a_pilula_sai_da_frente_e_volta() {
+        let manda = |a: App, msg, w| { APP.set(Some(a)); unsafe { janela(H, msg, WPARAM(w), EM_CIMA); } APP.take().unwrap() };
+        let t = Instant::now();
+        let l = ilha().lugar();
+        let (em, fora) = (POINT { x: l.left + 5, y: l.top + 5 }, POINT { x: l.left - 50, y: l.top + 5 });
+        let mut a = manda(ilha(), WM_MOUSEMOVE, 8);
+        assert!(a.sumida() && a.recua.escondeu && a.mouse.is_none());
+        // Uma mensagem atrasada do mouse não abre a ilha escondida.
+        a = manda(manda(a, WM_MOUSEMOVE, 0), WM_TIMER, T_ABRE);
+        assert!(a.sumida() && a.mouse.is_none() && a.vista == Vista::Repouso);
+        // Um aviso aparece normal, e depois dele ela continua fora da frente.
+        a.fila.push(aviso("Remédio", TipoAlerta::Lembrete(0)));
+        a.alerta = a.fila.remove(0);
+        a.vai(H, Vista::Alerta);
+        assert!(!a.recua.escondeu);
+        a.tique_recua(H, em, t);
+        a.clica(H, Acao::AvisoOk);
+        assert!(a.recua.escondeu);
+        a.tique_recua(H, fora, t);
+        a.tique_recua(H, fora, t + Duration::from_millis(300));
+        assert!(a.recua.escondeu);
+        a.tique_recua(H, fora, t + Duration::from_millis(400));
+        assert!(!a.recua.escondeu && !a.recua.ativo());
+        // Aberta pelo atalho, o gesto acabou: ao fechar, a pílula está lá.
+        let mut a = manda(a, WM_MOUSEMOVE, 8);
+        a.atalho(H, atalhos::ABRIR);
+        assert!(!a.recua.escondeu && a.vista == Vista::Aberta);
+        a.vai(H, Vista::Repouso);
+        assert!(!a.recua.escondeu);
+        // A curva que liga a pílula à borda também é dela: com o mouse parado ali, ela não volta para baixo dele.
+        let mut a = manda(ilha(), WM_MOUSEMOVE, 8);
+        for ms in [0, 500, 1000] { a.tique_recua(H, POINT { x: l.left - 5, y: l.top }, t + Duration::from_millis(ms)) }
+        assert!(a.recua.escondeu);
+        // Com outra tecla junto, ou com o botão apertado, vale o de sempre.
+        assert!(!manda(ilha(), WM_MOUSEMOVE, 8 | 4).recua.escondeu && !manda(ilha(), WM_MOUSEMOVE, 0).recua.escondeu);
+        let mut a = ilha();
+        a.pressionou = Some(POINT::default());
+        assert!(!manda(a, WM_MOUSEMOVE, 8).recua.escondeu);
+    }
+
+    #[test]
+    fn a_pilula_vira_traco_so_em_cima_de_uma_janela() {
+        let mut a = ilha();
+        let inteira = a.tam(Vista::Repouso);
+        a.olha_embaixo(H, TELA);
+        assert_eq!(a.tam(Vista::Repouso), inteira, "desligada de fábrica");
+        a.cfg.encolhe = true;
+        a.olha_embaixo(H, TELA);
+        assert_eq!((a.tam(Vista::Repouso), a.tam_pilula(false)), ((64.0, 5.0), inteira));
+        // O menu Iniciar passa por cima; a área de trabalho e uma janela longe dali devolvem a pílula.
+        a.olha_embaixo(H, recua::Frente::Passagem);
+        assert_eq!(a.tam(Vista::Repouso), (64.0, 5.0));
+        a.olha_embaixo(H, recua::Frente::Mesa);
+        assert_eq!(a.tam(Vista::Repouso), inteira);
+        a.olha_embaixo(H, TELA);
+        // Um aviso aparece normal e depois ela volta a ser traço.
+        a.alerta = aviso("Remédio", TipoAlerta::Lembrete(0));
+        a.vai(H, Vista::Alerta);
+        assert_eq!(a.tam(a.vista).1, 40.0);
+        a.clica(H, Acao::AvisoOk);
+        assert_eq!(a.tam(a.vista), (64.0, 5.0));
+        // Com o mouse parado nele, abre a ilha.
+        APP.set(Some(a));
+        unsafe { for (msg, w) in [(WM_MOUSEMOVE, 0), (WM_TIMER, T_ABRE)] { janela(H, msg, WPARAM(w), LPARAM(5 | 2 << 16)); } }
+        let mut a = APP.take().unwrap();
+        assert_eq!(a.vista, Vista::Aberta);
+        (a.mouse, a.ultima_vista) = (None, Vista::Aberta);
+        a.vai(H, Vista::Repouso);
+        assert_eq!(a.tam(a.vista), (64.0, 5.0));
+        // Na mão, aparece inteira; solta, confere de novo.
+        let l = a.lugar();
+        a.pressionou = Some(POINT { x: l.left + 5, y: l.top + 2 });
+        a.arrasta(H, POINT { x: l.left + 5, y: l.top + 500 });
+        a.olha_embaixo(H, TELA);
+        assert_eq!((a.arrasta, a.tam(a.vista)), (true, inteira));
+        a.arrasta = false;
+        a.olha_embaixo(H, TELA);
+        assert_eq!(a.tam(a.vista), (64.0, 5.0));
+        // Parado, o traço só é redesenhado quando há algo novo para dizer.
+        let antes = a.assinatura();
+        a.tot.cpu = 77.0;
+        assert_eq!(a.assinatura(), antes);
+        a.recado(H, &recado_de("a", "StopFailure", "rate_limit"));
+        assert_ne!(a.assinatura(), antes);
+        a.cfg.encolhe = false;
+        a.olha_embaixo(H, recua::Frente::Passagem);
+        assert_eq!(a.tam(a.vista).1, inteira.1, "desligar devolve na hora");
+    }
+
+    /// Quantos pontos claros há no quadro desenhado.
+    fn claros(a: &App, nome: &str) -> usize {
+        let arq = std::env::temp_dir().join(format!("pc-island-{nome}-{}.bin", std::process::id()));
+        a.des.fotografa_em(&arq);
+        let v = std::fs::read(&arq).unwrap();
+        let _ = std::fs::remove_file(&arq);
+        v[8..].chunks(4).filter(|p| p[1] > 110).count()
+    }
+
+    #[test]
+    fn a_ilha_que_encolhe_ate_o_traco_nao_pisca_clara() {
+        let mut a = ilha();
+        (a.cfg.encolhe, a.recua.cobre, a.vista) = (true, true, Vista::Repouso);
+        let _ = a.pinta(H);
+        let parado = claros(&a, "parado");
+        assert!(parado > 0);
+        // No começo da animação ela ainda tem o tamanho de antes: o da pílula, ou o da ilha aberta.
+        for de in [(240.0, 28.0), (468.0, 600.0)] {
+            a.anim = Some(Anim { de, ini: Instant::now() + Duration::from_secs(60), troca: false });
+            let _ = a.pinta(H);
+            let n = claros(&a, "comeco");
+            assert!(n <= parado, "{n} pontos claros, contra {parado} no traço parado");
+        }
+    }
+
+    /// Fotos da pílula fechada em todos os jeitos, em `%TEMP%\pc-island-fotos`: contas, avisos, em pé, transparência e traço.
+    #[test]
+    #[ignore]
+    fn fotos_da_pilula() {
+        let pasta = std::env::temp_dir().join("pc-island-fotos");
+        std::fs::create_dir_all(&pasta).unwrap();
+        let contas: [&[Option<f32>]; 5] = [&[Some(42.0)], &[Some(42.0), Some(87.0)], &[Some(100.0), Some(100.0)], &[Some(42.0), Some(87.0), Some(3.0)], &[None, Some(42.0)]];
+        let avisos = [("", ""), ("Stop", ""), ("StopFailure", "rate_limit"), ("Notification", "permission_prompt")];
+        for (em_pe, tr, notch, traco) in [(false, 0, true, false), (false, 40, true, false), (false, 0, false, false), (true, 0, true, false), (true, 40, true, false), (false, 40, true, true), (false, 0, false, true), (true, 0, true, true)] {
+            for (i, v) in contas.iter().enumerate() { for (j, (evento, tipo)) in avisos.iter().enumerate() {
+                if traco && i > 0 || i > 1 && j > 0 { continue }
+                let mut a = com_contas(v, em_pe);
+                (a.cfg.repouso, a.cfg.tr, a.cfg.notch, a.des.esc) = (["cpu", "mem", "limites"].map(String::from).into_iter().collect(), tr, notch, 2.0);
+                (a.tot.cpu, a.tot.mem, a.recua.cobre, a.animar) = (17.0, 64.0, traco, false);
+                if !evento.is_empty() { a.recado(H, &recado_de("a", evento, tipo)) }
+                let _ = a.pinta(H);
+                a.des.fotografa_em(&pasta.join(format!("{}-{}-{tr}-{}-{}contas-{}.bin", if traco { "traco" } else { "pilula" }, if em_pe { "pe" } else { "deitada" }, if notch { "presa" } else { "solta" }, i + 1, ["nada", "pronto", "erro", "espera"][j])));
+            } }
+        }
+        let a = ilha();
+        for s in ["Claude 42 | 87", "Claude 100 | 100", "Claude 2 87", "Claude 2 100", "Claude 100"] { println!("LARGURA {s}: {:.1}", a.des.larg(s, desenho::F::N13)) }
+        println!("LARGURA da opção: {:.1}", a.des.larg("Virar uma linha fina quando cobrir uma janela", desenho::F::T13));
     }
 }

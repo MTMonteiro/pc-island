@@ -17,12 +17,20 @@ pub struct Config { pub repouso: Vec<String>, pub aberta: Vec<String>, pub tr: u
     /// Jogo aberto: libera memória e segura os avisos. `claude` guarda o programa que os ganchos chamam; vazio, desligado.
     pub jogo: bool, pub claude: String, pub versoes: bool, pub servicos: bool, pub limites: bool, pub limite_avisa: bool, pub acordado: bool, pub picos: bool, pub avisada: String,
     /// Placas de vídeo que a ilha já viu neste PC: só uma nova entra sozinha, e a que a pessoa desmarcou não volta.
-    pub placas: Vec<String> }
+    pub placas: Vec<String>,
+    /// A pílula vira uma linha fina quando cobre uma janela.
+    pub encolhe: bool,
+    /// O aviso de disco quase cheio já saiu, e o espaço ainda não voltou.
+    pub disco_avisado: bool }
 
 pub const TAMANHOS: [u32; 5] = [90, 100, 110, 125, 150];
 
 /// Os testes ficam sem ele: não podem mudar as preferências de quem está usando o PC.
 fn arquivo() -> Option<PathBuf> { if cfg!(test) { return None } Some(PathBuf::from(std::env::var_os("APPDATA")?).join("pc-island").join("config.txt")) }
+
+/// A ilha nunca abriu para esta pessoa? Um arquivo que existe mas não se deixa ler não conta.
+pub fn primeira_vez() -> bool { arquivo().is_some_and(|a| nao_existe(&a)) }
+fn nao_existe(a: &Path) -> bool { a.try_exists().is_ok_and(|ha| !ha) }
 
 /// O texto do arquivo, aproveitando o que der: um acento gravado em ANSI ou a marca que alguns editores põem no começo
 /// não podem jogar fora as outras opções.
@@ -107,7 +115,7 @@ impl Config {
     pub fn padrao(itens: &[crate::Item]) -> Self {
         let gpu = itens.iter().rfind(|i| i.chave.starts_with("gpu"));
         let repouso = ["cpu", "mem"].iter().map(|s| s.to_string()).chain(gpu.map(|g| g.chave.clone())).chain(["midia", "uso"].map(String::from)).collect();
-        Config { repouso, aberta: itens.iter().map(|i| i.chave.clone()).collect(), tr: 0, ta: 0, limite: 90, pos: None, esconde: true, foco: 25, pausa: 5, som_aviso: false, lembretes: Lembrete::prontos(), tema: 0, destaque: 0, tamanho: 100, cantos: 50, notch: true, agua: true, abrir: Some(Atalho::padrao(ABRIR)), mic: Some(Atalho::padrao(MIC)), libera: Some(Atalho::padrao(LIBERA)), abas_min: 60, abas_auto: false, jogo: false, claude: String::new(), versoes: true, servicos: false, limites: false, limite_avisa: false, acordado: false, picos: true, avisada: String::new(), contas: Vec::new(), placas: itens.iter().filter(|i| i.chave.starts_with("gpu:")).map(|i| i.chave.clone()).collect() }
+        Config { repouso, aberta: itens.iter().map(|i| i.chave.clone()).collect(), tr: 0, ta: 0, limite: 90, pos: None, esconde: true, foco: 25, pausa: 5, som_aviso: false, lembretes: Lembrete::prontos(), tema: 0, destaque: 0, tamanho: 100, cantos: 50, notch: true, agua: true, abrir: Some(Atalho::padrao(ABRIR)), mic: Some(Atalho::padrao(MIC)), libera: Some(Atalho::padrao(LIBERA)), abas_min: 60, abas_auto: false, jogo: false, claude: String::new(), versoes: true, servicos: false, limites: false, limite_avisa: false, acordado: false, picos: true, avisada: String::new(), contas: Vec::new(), placas: itens.iter().filter(|i| i.chave.starts_with("gpu:")).map(|i| i.chave.clone()).collect(), encolhe: false, disco_avisado: false }
     }
 
     pub fn le(itens: &[crate::Item]) -> Self {
@@ -147,6 +155,8 @@ impl Config {
                 "contas" => c.contas = crate::limites::le_ordem(v),
                 "servicos_abertos" => c.servicos = v.trim() == "1",
                 "versao_avisada" => c.avisada = v.trim().into(),
+                "encolhe_sobre_janela" => c.encolhe = v.trim() == "1",
+                "disco_avisado" => c.disco_avisado = v.trim() == "1",
                 "abas_descansam_sozinhas" => c.abas_auto = v.trim() == "1",
                 "abas_paradas_min" => c.abas_min = v.trim().parse::<u32>().unwrap_or(60).clamp(5, 1440),
                 "tema" => c.tema = TEMAS.iter().position(|t| t.chave == v.trim()).unwrap_or(0),
@@ -201,7 +211,7 @@ impl Config {
         let pos = format!("{pos}contas={}\n", self.contas.join(","));
         let foco = format!("foco={};{}\naviso_com_som={}\n{}", self.foco, self.pausa, self.som_aviso as u8, self.lembretes.iter().map(|l| format!("lembrete={}\n", l.linha())).collect::<String>());
         let nome = |a: Option<Atalho>| a.map_or("nenhum".into(), |a| a.nome());
-        let atalhos = format!("versao=2\natalho_abrir={}\natalho_microfone={}\natalho_liberar={}\nabas_paradas_min={}\nabas_descansam_sozinhas={}\nmodo_jogo={}\navisos_claude={}\nprocurar_versoes={}\nservicos_abertos={}\nlimites_claude={}\navisa_limite_claude={}\nacordado_com_claude={}\nlembrar_picos={}\nversao_avisada={}\n", nome(self.abrir), nome(self.mic), nome(self.libera), self.abas_min, self.abas_auto as u8, self.jogo as u8, self.claude, self.versoes as u8, self.servicos as u8, self.limites as u8, self.limite_avisa as u8, self.acordado as u8, self.picos as u8, self.avisada);
+        let atalhos = format!("versao=2\natalho_abrir={}\natalho_microfone={}\natalho_liberar={}\nabas_paradas_min={}\nabas_descansam_sozinhas={}\nmodo_jogo={}\navisos_claude={}\nprocurar_versoes={}\nservicos_abertos={}\nlimites_claude={}\navisa_limite_claude={}\nacordado_com_claude={}\nlembrar_picos={}\nencolhe_sobre_janela={}\ndisco_avisado={}\nversao_avisada={}\n", nome(self.abrir), nome(self.mic), nome(self.libera), self.abas_min, self.abas_auto as u8, self.jogo as u8, self.claude, self.versoes as u8, self.servicos as u8, self.limites as u8, self.limite_avisa as u8, self.acordado as u8, self.picos as u8, self.encolhe as u8, self.disco_avisado as u8, self.avisada);
         let visual = format!("tema={}\ndestaque={}\ntamanho={}\ncantos={}\nformato={}\nagua_na_pilula={}\n", TEMAS[self.tema].chave, DESTAQUES[self.destaque].0, self.tamanho, self.cantos, if self.notch { "preso" } else { "flutuante" }, self.agua as u8);
         format!("repouso={}\naberta={}\nplacas={}\ntransparencia_repouso={}\ntransparencia_aberta={}\nlimite_alerta={}\nesconder_na_captura={}\n{atalhos}{visual}{foco}{pos}", self.repouso.join(","), self.aberta.join(","), self.placas.join(","), self.tr, self.ta, self.limite, self.esconde as u8)
     }
@@ -240,7 +250,7 @@ mod testes {
     #[test]
     fn tudo_que_grava_volta_igual() {
         let mut c = Config::padrao(&itens(&AS_DUAS));
-        (c.tr, c.limite, c.foco, c.jogo, c.tamanho) = (15, 80, 50, true, 125);
+        (c.tr, c.limite, c.foco, c.jogo, c.tamanho, c.encolhe, c.disco_avisado) = (15, 80, 50, true, 125, true, true);
         c.pos = Some(Pos { monitor: "M".into(), fx: 0.25, fy: 1.0 });
         assert!(Config::do_texto(&c.texto(), &itens(&AS_DUAS)) == c);
     }
@@ -340,8 +350,9 @@ mod testes {
         (c.tr, c.limite, c.jogo) = (15, 80, true);
         let t = c.texto();
         let abre = |b: &[u8]| { let _ = std::fs::remove_file(&ruim); std::fs::write(&a, b).unwrap(); Config::do_texto(&le_de(&a).unwrap(), &it) };
-        assert!(le_de(&a).is_none());
+        assert!(le_de(&a).is_none() && nao_existe(&a), "primeira abertura");
         grava_em(&a, &t).unwrap();
+        assert!(!nao_existe(&a));
         assert!(Config::do_texto(&le_de(&a).unwrap(), &it) == c && !ruim.exists() && !d.join("config.tmp").exists());
 
         // Um acento em ANSI estraga só a letra dele.

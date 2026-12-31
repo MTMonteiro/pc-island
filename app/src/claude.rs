@@ -2,6 +2,7 @@
 //! O gancho abre este mesmo programa com `--claude`; ele só repassa o recado para a ilha aberta e sai.
 use crate::jogo::Frente;
 use crate::json::{aspas, le, No, Valor};
+use crate::limites::hoje;
 use crate::trabalho::{agora, wsl_com, Evento, Saida};
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -33,8 +34,13 @@ const PARADA: Duration = Duration::from_secs(45);
 /// Como começam os pedidos que o Claude Code faz a si mesmo, quando um agente volta ou escreve, ou outra sessão escreve. A
 /// pessoa não está nela por isso. É o texto que o gancho recebe; o do histórico da conversa tem uma frase a mais na frente.
 const SOZINHO: [&str; 3] = ["<task-notification>", "<agent-message", "<cross-session-message"];
+/// Até quando, em segundos, uma sessão guardada no disco ainda diz alguma coisa.
+const GUARDADA: i64 = 2 * 86400;
+pub const CAIU: &str = "Parou quando o PC reiniciou";
 pub const MAX: usize = 7;
 pub const SEM_JANELA: &str = "Não achei a janela desta sessão";
+const COM_WSL: &str = "Parou junto com o WSL";
+const NO_LIMITE: &str = "Chegou ao limite de uso";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Estado { Trabalha, Espera, Fim, Erro }
@@ -48,8 +54,15 @@ impl Onde {
 
 /// `pedido` é a hora da última mensagem da pessoa; `pergunta` diz se a espera é por uma pergunta ou um plano, que avisam
 /// quando são respondidos (uma permissão não avisa); `sem_janela`, que o último clique não achou para onde ir. `nova` diz se
-/// é uma conversa que acabou de começar no app (`None` até alguém reparar), e `janela` é o nome que se viu nela.
-pub struct Sessao { pub n: u32, id: String, pub nome: String, pub titulo: String, pub texto: String, pub estado: Estado, pub desde: Instant, visto: Instant, pub novo: bool, pub onde: Onde, pedido: Option<Instant>, pergunta: bool, sem_janela: bool, nova: Option<bool>, janela: String }
+/// é uma conversa que acabou de começar no app (`None` até alguém reparar), e `janela` é o nome que se viu nela. `caiu`: o PC
+/// reiniciou com ela no meio.
+pub struct Sessao { pub n: u32, id: String, pub nome: String, pub titulo: String, pub texto: String, pub estado: Estado, pub desde: Instant, visto: Instant, pub novo: bool, pub onde: Onde, pedido: Option<Instant>, pergunta: bool, sem_janela: bool, nova: Option<bool>, janela: String,
+    pub caiu: bool, horas: Horas,
+    /// Roda dentro do WSL: para junto com ele.
+    wsl: bool }
+/// As mesmas horas da sessão no relógio do Windows, o único que vale depois de a ilha fechar.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Horas { visto: i64, desde: i64, pedido: i64 }
 impl Sessao {
     /// A segunda linha dela na aba Claude.
     pub fn linha(&self) -> &str {
@@ -62,24 +75,28 @@ impl Sessao {
     fn viu(&mut self) {
         self.novo = false;
         if self.estado != Estado::Espera { return }
-        self.visto = Instant::now();
+        (self.visto, self.horas.visto) = (Instant::now(), hoje());
         if !self.pergunta { (self.estado, self.texto) = (Estado::Trabalha, String::new()) }
     }
 }
 
 /// `olhada` é a sessão nova que está à vista, e `na_frente` há quantas leituras.
 #[derive(Default)]
-pub struct Sessoes { pub v: Vec<Sessao>, conta: u32, na_frente: u32, olhada: Option<u32> }
+pub struct Sessoes { pub v: Vec<Sessao>, conta: u32, na_frente: u32, olhada: Option<u32>,
+    /// Algo mudou, e o disco ainda não sabe.
+    pub mudou: bool }
 
 #[derive(Debug, PartialEq, Default)]
-struct Recado { evento: String, id: String, pasta: String, entrada: String, app: String, orca: String, terminal: String, tipo: String, texto: String, titulo: String }
+struct Recado { evento: String, id: String, pasta: String, entrada: String, app: String, orca: String, terminal: String, tipo: String, texto: String, titulo: String,
+    /// "1" se quem mandou foi o gancho do WSL.
+    wsl: String }
 
 impl Recado {
-    fn vira(&self) -> String { [&self.evento, &self.id, &self.pasta, &self.entrada, &self.app, &self.orca, &self.terminal, &self.tipo, &self.texto, &self.titulo].map(|s| s.replace(SEPARA, " ")).join(&SEPARA.to_string()) }
+    fn vira(&self) -> String { [&self.evento, &self.id, &self.pasta, &self.entrada, &self.app, &self.orca, &self.terminal, &self.tipo, &self.texto, &self.titulo, &self.wsl].map(|s| s.replace(SEPARA, " ")).join(&SEPARA.to_string()) }
     fn volta(s: &str) -> Option<Recado> {
         let mut p = s.split(SEPARA).map(String::from);
         let mut c = || p.next();
-        let r = Recado { evento: c()?, id: c()?, pasta: c()?, entrada: c()?, app: c()?, orca: c()?, terminal: c()?, tipo: c()?, texto: c()?, titulo: c()? };
+        let r = Recado { evento: c()?, id: c()?, pasta: c()?, entrada: c()?, app: c()?, orca: c()?, terminal: c()?, tipo: c()?, texto: c()?, titulo: c()?, wsl: c().unwrap_or_default() };
         (!r.id.is_empty()).then_some(r)
     }
 }
@@ -141,8 +158,10 @@ pub fn gancho(args: &[String]) {
     if std::io::stdin().lock().take(8 << 20).read_to_end(&mut b).is_err() { return }
     // No Windows o gancho herda as variáveis; do WSL elas não passam e vêm como argumentos.
     let env = |s: &str| std::env::var(s).unwrap_or_default();
+    let do_wsl = args.len() > 2;
     let args: Vec<String> = if args.len() > 2 { args[2..].to_vec() } else { vec![env("CLAUDE_CODE_ENTRYPOINT"), env("CLAUDE_CODE_HOST_SESSION_ID"), env("ORCA_PANE_KEY"), env("TERM_PROGRAM"), env("CLAUDE_PROJECT_DIR")] };
-    let Some(r) = le_gancho(&String::from_utf8_lossy(&b), &args) else { return };
+    let Some(mut r) = le_gancho(&String::from_utf8_lossy(&b), &args) else { return };
+    if do_wsl { r.wsl = "1".into() }
     let s = r.vira();
     unsafe {
         let Ok(h) = FindWindowW(&HSTRING::from(crate::CLASSE), w!("PC Island")) else { return };
@@ -162,15 +181,20 @@ pub unsafe fn recebe(lp: LPARAM) -> Option<String> {
 #[derive(PartialEq, Debug)]
 pub enum Efeito { Nada, Muda, Avisa(u32) }
 
+/// Ao desligar, o Windows fecha os programas, e cada conversa se despede como se tivesse acabado. Quem a interrompeu foi o PC.
+pub fn cai_com_o_pc(r: &str, desligando: bool) -> bool { desligando && r.split(SEPARA).next() == Some("SessionEnd") }
+
 impl Sessoes {
     pub fn chega(&mut self, s: &str) -> Efeito {
         let Some(r) = Recado::volta(s) else { return Efeito::Nada };
         let agora = Instant::now();
-        self.v.retain(|s| agora - s.visto < ESQUECE);
+        let hora = hoje();
+        self.mudou = true;
+        self.v.retain(|s| agora - s.visto < ESQUECE || s.caiu && hora - s.horas.visto < GUARDADA);
         if r.evento == "SessionEnd" {
             // Com pouca memória, o app do Claude encerra as conversas paradas que não estão na tela: justo as que têm um aviso
             // que ninguém viu. Elas ficam, e o clique ainda as abre. Num terminal, ou com um /clear, quem fechou foi a pessoa.
-            let fica = |s: &Sessao| s.novo && s.estado != Estado::Espera && matches!(s.onde, Onde::App(_)) && r.tipo != "clear" && agora.saturating_duration_since(s.desde) >= PARADA;
+            let fica = |s: &Sessao| s.novo && !s.caiu && s.estado != Estado::Espera && matches!(s.onde, Onde::App(_)) && r.tipo != "clear" && agora.saturating_duration_since(s.desde) >= PARADA;
             let n = self.v.len();
             self.v.retain(|s| s.id != r.id || fica(s));
             return if n == self.v.len() { Efeito::Nada } else { Efeito::Muda };
@@ -179,23 +203,26 @@ impl Sessoes {
         let onde = if !r.orca.is_empty() || r.entrada == "orca" { Onde::Orca } else if !r.app.is_empty() { Onde::App(r.app) } else if r.entrada.contains("vscode") || r.terminal == "vscode" { Onde::VsCode } else { Onde::Terminal };
         let i = self.v.iter().position(|s| s.id == r.id).unwrap_or_else(|| {
             self.conta += 1;
-            self.v.push(Sessao { n: self.conta, id: r.id.clone(), nome: String::new(), titulo: String::new(), texto: String::new(), estado: Estado::Trabalha, desde: agora, visto: agora, novo: false, onde: onde.clone(), pedido: None, pergunta: false, sem_janela: false, nova: Some(false), janela: String::new() });
+            self.v.push(Sessao { n: self.conta, id: r.id.clone(), nome: String::new(), titulo: String::new(), texto: String::new(), estado: Estado::Trabalha, desde: agora, visto: agora, novo: false, onde: onde.clone(), pedido: None, pergunta: false, sem_janela: false, nova: Some(false), janela: String::new(),
+                caiu: false, horas: Horas { desde: hora, ..Default::default() }, wsl: false });
             self.v.len() - 1
         });
         let s = &mut self.v[i];
-        s.visto = agora;
+        (s.visto, s.horas.visto) = (agora, hora);
+        s.caiu = false;
         s.onde = onde;
+        s.wsl = r.wsl == "1";
         s.sem_janela = false;
         if r.evento == "UserPromptSubmit" {
             // No segundo pedido em diante o título já é o de verdade.
             (s.nova, s.janela) = (if s.pedido.is_none() { None } else { Some(false) }, String::new());
-            s.pedido = Some(agora);
+            (s.pedido, s.horas.pedido) = (Some(agora), hora);
         }
         if !r.pasta.is_empty() { s.nome = r.pasta }
         if !r.titulo.is_empty() { s.titulo = r.titulo }
         let (estado, texto) = match r.evento.as_str() {
             "Stop" => (Estado::Fim, r.texto),
-            "StopFailure" => (Estado::Erro, match r.tipo.as_str() { "rate_limit" => "Chegou ao limite de uso".into(), _ if !r.texto.is_empty() => r.texto, t => format!("Parou com um erro ({t})") }),
+            "StopFailure" => (Estado::Erro, match r.tipo.as_str() { "rate_limit" => NO_LIMITE.into(), _ if !r.texto.is_empty() => r.texto, t => format!("Parou com um erro ({t})") }),
             "Notification" | "PermissionRequest" => (Estado::Espera, match r.tipo.as_str() { "AskUserQuestion" => "Tem uma pergunta para você".into(), "ExitPlanMode" => "Tem um plano para você aprovar".into(), "permission_prompt" => "Precisa da sua permissão".into(), _ if !r.texto.is_empty() => r.texto, _ => "Precisa de uma resposta".into() }),
             _ => (Estado::Trabalha, String::new()),
         };
@@ -209,7 +236,7 @@ impl Sessoes {
         let incerta = talvez && matches!(s.onde, Onde::Orca | Onde::Terminal);
         let texto = if incerta { "Precisa de uma resposta".into() } else { texto };
         s.pergunta = incerta || matches!(r.tipo.as_str(), "AskUserQuestion" | "ExitPlanMode");
-        if s.estado != estado || estado != Estado::Trabalha { s.desde = agora }
+        if s.estado != estado || estado != Estado::Trabalha { (s.desde, s.horas.desde) = (agora, hora) }
         (s.estado, s.texto) = (estado, texto);
         s.novo = estado != Estado::Trabalha;
         if s.novo { Efeito::Avisa(s.n) } else { Efeito::Muda }
@@ -242,7 +269,7 @@ impl Sessoes {
             None => if let Some(s) = self.v.iter_mut().filter(|s| s.nova == Some(true)).max_by_key(|s| s.pedido) {
                 // De volta ao começo do app depois de já ter um nome, a pessoa saiu dela: o próximo nome é de outra.
                 let saiu = !s.janela.is_empty() && f.titulo == "Claude";
-                if saiu || s.pedido.is_none_or(|p| p.elapsed() >= BATISMO) { s.nova = Some(false) } else if f.titulo.ends_with(" — Claude") { s.janela = f.titulo.clone() }
+                if saiu || s.pedido.is_none_or(|p| p.elapsed() >= BATISMO) { s.nova = Some(false) } else if f.titulo.ends_with(" — Claude") && s.janela != f.titulo { s.janela = f.titulo.clone(); self.mudou = true }
             },
         }
     }
@@ -254,6 +281,7 @@ impl Sessoes {
         self.olhada = n;
         if self.na_frente < 3 { return false }
         self.na_frente = 0;
+        self.mudou = true;
         if let Some(s) = self.v.iter_mut().find(|s| Some(s.n) == n) { s.viu() }
         true
     }
@@ -265,6 +293,16 @@ impl Sessoes {
             let ha = agora.saturating_duration_since(s.visto);
             match s.estado { Estado::Trabalha => ha < SEGURA, Estado::Espera => s.pergunta && !s.novo && ha < RECUSA, _ => false }
         }).count()
+    }
+    /// Quantas trabalham dentro do WSL: as que parar o WSL corta no meio.
+    pub fn no_wsl(&self) -> usize { self.no_wsl_em(Instant::now()) }
+    fn no_wsl_em(&self, agora: Instant) -> usize { self.v.iter().filter(|s| s.wsl && s.estado == Estado::Trabalha && agora.saturating_duration_since(s.visto) < SEGURA).count() }
+    /// O WSL parou: quem trabalhava nele não vai mandar mais notícia nenhuma, e ficaria horas como "Trabalhando".
+    pub fn parou_o_wsl(&mut self) {
+        for s in self.v.iter_mut().filter(|s| s.wsl && s.estado == Estado::Trabalha) {
+            (s.estado, s.texto, s.desde, s.horas.desde) = (Estado::Erro, COM_WSL.into(), Instant::now(), hoje());
+            self.mudou = true;
+        }
     }
     pub fn novas(&self) -> usize { self.v.iter().filter(|s| s.novo).count() }
     pub fn acha(&self, n: u32) -> Option<&Sessao> { self.v.iter().find(|s| s.n == n) }
@@ -279,6 +317,7 @@ impl Sessoes {
     /// Leva até a sessão. Devolve se achou para onde ir; se não, a pessoa não viu nada, e ela continua como estava.
     pub fn abre(&mut self, n: u32) -> bool {
         let Some(s) = self.v.iter_mut().find(|s| s.n == n) else { return false };
+        self.mudou = true;
         s.novo = false;
         s.sem_janela = false;
         if cfg!(test) || crate::som::SO.is_some() { s.viu(); return true }
@@ -292,6 +331,82 @@ impl Sessoes {
         s.sem_janela = !traz(s.onde.exe());
         if !s.sem_janela { s.viu() }
         !s.sem_janela
+    }
+}
+
+// ---- No disco: a ilha que fecha e abre continua de onde parou ----
+
+/// O instante de `seg` segundos atrás. O relógio do `Instant` começa quando o PC liga, e antes disso não há nada: fica o
+/// começo dele.
+fn atras(agora: Instant, seg: i64) -> Instant {
+    let (mut a, mut b) = (0, seg.max(0) as u64 + 1);
+    while b - a > 1 { let m = (a + b) / 2; if agora.checked_sub(Duration::from_secs(m)).is_some() { a = m } else { b = m } }
+    agora - Duration::from_secs(a)
+}
+
+impl Sessao {
+    /// Há quantos minutos ela está assim.
+    pub fn min(&self) -> u64 { (hoje() - self.horas.desde).max(0) as u64 / 60 }
+
+    /// Estado, aviso não visto, horas, onde está aberta, número, pasta, título e se é no WSL. A pergunta e a resposta não vão para o disco.
+    fn guarda(&self) -> String {
+        let estado = match self.estado { _ if self.caiu => "caiu", Estado::Trabalha => "trabalha", Estado::Espera if self.pergunta => "pergunta", Estado::Espera => "espera", Estado::Fim => "fim", Estado::Erro if self.texto == COM_WSL => "wsl", Estado::Erro if self.texto == NO_LIMITE => "limite", Estado::Erro => "erro" };
+        let onde = match &self.onde { Onde::App(id) => format!("app:{id}"), Onde::Orca => "orca".into(), Onde::VsCode => "vscode".into(), Onde::Terminal => "terminal".into() };
+        let titulo = if self.titulo.is_empty() { self.janela.strip_suffix(" — Claude").unwrap_or("") } else { &self.titulo };
+        let h = self.horas;
+        [estado, if self.novo { "1" } else { "0" }, &h.visto.to_string(), &h.desde.to_string(), &h.pedido.to_string(), &onde, &self.id, &self.nome, titulo, if self.wsl { "1" } else { "0" }].map(|s| s.replace(|c: char| c.is_control(), " ")).join("\t") + "\n"
+    }
+
+    /// `gravado` é a hora do arquivo, e `reiniciou`, a do reinício, se houve um depois dele. Nada se ela venceu ou se já
+    /// estava morta quando o PC caiu.
+    fn volta(l: &str, gravado: i64, reiniciou: Option<i64>, agora: Instant, hoje: i64) -> Option<Sessao> {
+        let mut c = l.split('\t');
+        let (estado, mut novo) = (c.next()?, c.next()? == "1");
+        let mut hora = || c.next()?.parse().ok().filter(|h| (0..=hoje + 86400).contains(h));
+        let mut horas = Horas { visto: hora()?, desde: hora()?, pedido: hora()? };
+        let onde = match c.next()? { "orca" => Onde::Orca, "vscode" => Onde::VsCode, "terminal" => Onde::Terminal, o => Onde::App(o.strip_prefix("app:")?.into()) };
+        let id = c.next().filter(|i| !i.is_empty())?.into();
+        let (nome, titulo, wsl) = (c.next()?.into(), c.next()?.into(), c.next() == Some("1"));
+        if hoje - horas.visto >= GUARDADA { return None }
+        let (mut caiu, mut pergunta) = (estado == "caiu", estado == "pergunta");
+        let (mut estado, mut texto) = match estado {
+            "trabalha" => (Estado::Trabalha, ""), "fim" => (Estado::Fim, ""), "erro" => (Estado::Erro, "Parou com um erro"), "caiu" => (Estado::Erro, CAIU),
+            "wsl" => (Estado::Erro, COM_WSL), "limite" => (Estado::Erro, NO_LIMITE),
+            "espera" | "pergunta" => (Estado::Espera, "Precisa de uma resposta"), _ => return None,
+        };
+        if let Some(r) = reiniciou {
+            // O programa em que ela estava aberta também fechou: já não se sabe o que ele mostra.
+            horas.pedido = 0;
+            if matches!(estado, Estado::Trabalha | Estado::Espera) {
+                if gravado - horas.visto >= SEGURA.as_secs() as i64 { return None }
+                (estado, texto, caiu, novo, pergunta, horas.desde) = (Estado::Erro, CAIU, true, true, false, r);
+            }
+        }
+        let em = |h: i64| atras(agora, hoje - h);
+        Some(Sessao { n: 0, id, nome, titulo, texto: texto.into(), estado, desde: em(horas.desde), visto: em(horas.visto), novo, onde, pedido: (horas.pedido > 0).then(|| em(horas.pedido)), pergunta, sem_janela: false, nova: Some(false), janela: String::new(), caiu, horas, wsl })
+    }
+}
+
+impl Sessoes {
+    pub fn guarda(&self) -> String { self.v.iter().map(Sessao::guarda).collect() }
+    /// A lista como estava, e quantas o reinício do PC acabou de interromper.
+    pub fn volta(linhas: &[&str], gravado: i64, reiniciou: Option<i64>, agora: Instant, hoje: i64) -> (Self, usize) {
+        let mut v: Vec<Sessao> = linhas.iter().filter_map(|l| Sessao::volta(l, gravado, reiniciou, agora, hoje)).collect();
+        // As de antes de o PC ligar ficam todas com o mesmo instante: esta ordem as desempata na tela.
+        v.sort_by_key(|s| std::cmp::Reverse(s.horas.desde));
+        for (s, n) in v.iter_mut().zip(1..) { s.n = n }
+        let paradas = v.iter().filter(|s| s.caiu && Some(s.horas.desde) == reiniciou).count();
+        (Sessoes { conta: v.len() as u32, v, ..Default::default() }, paradas)
+    }
+    /// Desligada, a ilha não lembra de nenhuma, nem no disco.
+    pub fn esquece(&mut self) { *self = Sessoes { mudou: true, ..Default::default() } }
+    /// Resta alguma parada pelo reinício que a pessoa ainda não viu?
+    pub fn alguma_caiu(&self) -> bool { self.v.iter().any(|s| s.caiu && s.novo) }
+    /// Tira as que passaram 2 dias sem notícia. Sem isto, com o Claude parado, elas ficariam no disco até a ilha fechar.
+    pub fn vence(&mut self, hoje: i64) {
+        let n = self.v.len();
+        self.v.retain(|s| hoje - s.horas.visto < GUARDADA);
+        self.mudou |= n != self.v.len();
     }
 }
 
@@ -481,6 +596,33 @@ mod testes {
         s.chega(&le_gancho(&json, &args(&[entrada, if entrada == "claude-desktop" { "local_1" } else { "" }, "", "", "/x/ilha"])).unwrap().vira())
     }
     const APP: &str = "claude-desktop";
+
+    #[test]
+    fn o_wsl_para_e_leva_as_conversas_dele() {
+        let mut s = Sessoes::default();
+        let r = |evento: &str, id: &str, wsl: &str| [evento, id, "loja", "cli", "", "", "", "", "", "", wsl].join("\u{1f}");
+        for (e, id, w) in [("UserPromptSubmit", "a", "1"), ("UserPromptSubmit", "b", ""), ("Stop", "c", "1"), ("UserPromptSubmit", "d", "1")] { s.chega(&r(e, id, w)); }
+        assert_eq!((s.no_wsl(), s.no_wsl_em(Instant::now() + SEGURA)), (2, 0), "a do Windows, a que terminou e as esquecidas não contam");
+        s.parou_o_wsl();
+        assert_eq!(s.v.iter().map(|s| s.estado).collect::<Vec<_>>(), [Estado::Erro, Estado::Trabalha, Estado::Fim, Estado::Erro]);
+        assert_eq!((s.v[0].linha(), s.novas(), s.no_wsl(), s.trabalhando()), ("Parou junto com o WSL", 1, 0, 1), "sem aviso novo: só o da que já tinha terminado");
+        s.chega(&r("UserPromptSubmit", "a", "1"));
+        assert_eq!((s.v[0].linha(), s.no_wsl()), ("Trabalhando", 1), "retomada, volta ao normal");
+        // A ilha que fecha e abre continua sabendo quais são do WSL.
+        s.mudou = false;
+        let t = s.guarda();
+        let (mut d, _) = Sessoes::volta(&t.lines().collect::<Vec<_>>(), hoje(), None, Instant::now(), hoje());
+        assert_eq!((d.no_wsl(), d.trabalhando()), (1, 2));
+        d.parou_o_wsl();
+        assert_eq!((d.no_wsl(), d.trabalhando(), d.mudou), (0, 1, true), "e isso também vai para o disco");
+        // O motivo é da ilha, e não da conversa: volta do disco igual.
+        d.chega(&["StopFailure", "d", "loja", "cli", "", "", "", "rate_limit", "", "", "1"].join("\u{1f}"));
+        let t = d.guarda();
+        let (d, _) = Sessoes::volta(&t.lines().collect::<Vec<_>>(), hoje(), None, Instant::now(), hoje());
+        for motivo in [COM_WSL, NO_LIMITE] { assert_eq!(d.v.iter().filter(|s| s.linha() == motivo).count(), 1, "{motivo}") }
+        // Um recado de uma ilha mais antiga vem sem a marca.
+        assert_eq!(Recado::volta(&["Stop", "x", "", "", "", "", "", "", "", ""].join("\u{1f}")).map(|r| r.wsl), Some(String::new()));
+    }
 
     #[test]
     fn no_app_so_a_do_titulo_esta_a_vista() {
@@ -784,6 +926,132 @@ mod testes {
         let d = s.v.iter().find(|s| s.id == "d").unwrap();
         assert!(d.estado == Estado::Trabalha && d.visto >= antes);
         assert_eq!(s.trabalhando(), 1);
+    }
+
+    const T: i64 = 1_798_637_400;
+    /// Um `agora` longe da hora em que o PC ligou, para haver passado de sobra.
+    fn depois() -> Instant { Instant::now() + Duration::from_secs(5 * 86400) }
+    /// Uma linha do arquivo: a última notícia foi `ha` segundos antes de `T`.
+    fn guardada(estado: &str, id: &str, novo: u8, ha: i64) -> String { format!("{estado}\t{novo}\t{}\t{}\t{}\tapp:local_1\t{id}\tilha\tT{id}", T - ha, T - ha, T - ha) }
+    /// Abre a ilha em `T + depois`, com o arquivo gravado em `T`.
+    fn abre_com(linhas: &[String], reiniciou: Option<i64>, ha: i64) -> (Sessoes, usize) { Sessoes::volta(&linhas.iter().map(String::as_str).collect::<Vec<_>>(), T, reiniciou, depois(), T + ha) }
+    const HORA: i64 = 3600;
+
+    #[test]
+    fn a_ilha_que_fecha_e_abre_volta_como_estava() {
+        let mut s = Sessoes::default();
+        ev(&mut s, APP, "UserPromptSubmit", "a", "Trabalho", "");
+        ev(&mut s, "orca", "UserPromptSubmit", "b", "", "");
+        ev(&mut s, "orca", "Stop", "b", "", "");
+        ev(&mut s, "claude-vscode", "PermissionRequest", "c", "", "AskUserQuestion");
+        ev(&mut s, "cli", "StopFailure", "d", "", "");
+        assert!(std::mem::take(&mut s.mudou));
+        // Uma conversa nova, que só tem o nome visto na janela.
+        pede(&mut s, "e", "", &frente("claude.exe", "Claude"));
+        s.olha(&no_app("Nome da janela"));
+        let t = s.guarda();
+        let ver = |s: &Sessoes| { let mut v: Vec<_> = s.v.iter().map(|s| (s.id.clone(), s.nome.clone(), s.estado, s.novo, s.onde.clone(), s.pedido.is_some(), s.pergunta, s.horas)).collect(); v.sort_by_key(|x| x.0.clone()); v };
+        let linhas: Vec<&str> = t.lines().collect();
+        let (d, n) = Sessoes::volta(&linhas, hoje(), None, depois(), hoje());
+        assert_eq!((ver(&d), n, d.novas(), d.trabalhando_em(depois())), (ver(&s), 0, 3, 2));
+        assert_eq!(d.a_vista(&no_app("Nome da janela")).and_then(|n| d.acha(n)).map(|s| s.id.as_str()), Some("e"));
+        assert_eq!(d.a_vista(&frente("orca.exe", "")).and_then(|n| d.acha(n)).map(|s| s.id.as_str()), Some("b"));
+        let mut linhas_de_volta: Vec<_> = d.v.iter().map(|s| s.linha().to_string()).collect();
+        linhas_de_volta.sort();
+        assert_eq!(linhas_de_volta, ["Parou com um erro", "Precisa de uma resposta", "Terminou", "Trabalhando", "Trabalhando"], "nem a resposta nem a pergunta vão para o disco");
+        // As que chegam depois continuam a numeração.
+        let mut d = d;
+        assert_eq!(ev(&mut d, "cli", "Stop", "z", "", ""), Efeito::Avisa(6));
+    }
+
+    #[test]
+    fn a_resposta_nao_vai_para_o_disco() {
+        let mut s = Sessoes::default();
+        manda(&mut s, r#"{"hook_event_name":"Stop","session_id":"a","session_title":"Um\ttítulo","last_assistant_message":"segredo da resposta"}"#);
+        let t = s.guarda();
+        assert!(!t.contains("segredo") && t.lines().count() == 1 && t.trim_end().split('\t').count() == 10, "{t}");
+        s.v[0].titulo = "a\tb\nc".into();
+        assert_eq!(s.guarda().lines().next().unwrap().split('\t').nth(8), Some("a b c"));
+    }
+
+    #[test]
+    fn sem_reiniciar_quem_trabalhava_segura_o_pc() {
+        let v = [guardada("trabalha", "a", 0, 60), guardada("fim", "b", 1, 60), guardada("pergunta", "c", 0, 60)];
+        let (s, n) = abre_com(&v, None, 5);
+        assert_eq!((n, s.novas(), s.trabalhando_em(depois())), (0, 1, 2));
+        // Fechada por muito tempo, vale a hora da última notícia.
+        assert_eq!(abre_com(&v, None, 4 * HORA).0.trabalhando_em(depois()), 0);
+    }
+
+    #[test]
+    fn o_pc_que_reinicia_interrompe_quem_estava_no_meio() {
+        let v = [guardada("trabalha", "a", 0, 60), guardada("espera", "b", 0, 2 * HORA), guardada("pergunta", "c", 1, 60), guardada("fim", "d", 1, 60), guardada("fim", "e", 0, 60), guardada("trabalha", "f", 0, 3 * HORA)];
+        let (mut s, n) = abre_com(&v, Some(T + 600), 660);
+        assert_eq!((n, s.v.len(), s.trabalhando_em(depois())), (3, 5, 0), "a sem notícia há 3 h já estava morta");
+        for id in ["a", "b", "c"] { let x = s.v.iter().find(|s| s.id == id).unwrap(); assert_eq!((x.estado, x.linha(), x.novo, x.caiu, x.horas.desde), (Estado::Erro, CAIU, true, true, T + 600), "{id}") }
+        assert_eq!((s.v.iter().find(|s| s.id == "d").unwrap().linha(), s.novas()), ("Terminou", 4));
+        assert_eq!(s.ordem()[..3].iter().filter(|s| s.caiu).count(), 3, "no alto da lista");
+        // A ilha fecha e abre de novo, ou se atualiza: a marca continua, e não há outro aviso.
+        let t = s.guarda();
+        let (r, n) = Sessoes::volta(&t.lines().collect::<Vec<_>>(), T + 660, None, depois(), T + 900);
+        assert_eq!((n, r.v.iter().filter(|s| s.linha() == CAIU).count(), r.novas()), (0, 3, 4));
+        // Outro reinício não conta as mesmas de novo.
+        assert_eq!(Sessoes::volta(&t.lines().collect::<Vec<_>>(), T + 660, Some(T + 5000), depois(), T + 5060).1, 0);
+        // Olhar não tira a marca; qualquer notícia tira.
+        assert!(s.abre(s.v.iter().find(|s| s.id == "a").unwrap().n));
+        assert_eq!(s.v.iter().find(|s| s.id == "a").map(|s| (s.novo, s.linha())), Some((false, CAIU)));
+        for (id, e) in [("a", "UserPromptSubmit"), ("b", "Stop"), ("c", "SessionEnd")] { ev(&mut s, APP, e, id, "", ""); assert!(!s.v.iter().any(|s| s.id == id && s.caiu), "{id}") }
+        assert!(!s.alguma_caiu());
+    }
+
+    #[test]
+    fn o_arquivo_vence_em_dois_dias() {
+        let v = [guardada("trabalha", "a", 0, 0), guardada("fim", "b", 1, 0), guardada("caiu", "c", 1, 0)];
+        for r in [None, Some(T + 60)] { assert_eq!([abre_com(&v, r, 2 * 86400 - 1).0.v.len(), abre_com(&v, r, 2 * 86400).0.v.len()], [3, 0]) }
+    }
+
+    #[test]
+    fn com_a_ilha_aberta_tambem_vence() {
+        let v = [guardada("trabalha", "a", 0, 60), guardada("fim", "b", 1, 2 * 86400 - 60)];
+        let mut s = abre_com(&v, None, 0).0;
+        s.vence(T + 59);
+        assert_eq!((s.v.len(), s.mudou), (2, false));
+        s.vence(T + 60);
+        assert_eq!((s.v.len(), s.novas(), s.mudou), (1, 0, true));
+    }
+
+    /// O nome que o app dá a uma conversa nova chega depois do pedido: se o PC cair, a lista ainda diz qual é.
+    #[test]
+    fn o_nome_visto_na_janela_vai_para_o_disco() {
+        let mut s = Sessoes::default();
+        pede(&mut s, "e", "", &frente("claude.exe", "Claude"));
+        s.mudou = false;
+        s.olha(&no_app("Nome da janela"));
+        assert!(std::mem::take(&mut s.mudou) && s.guarda().ends_with("\tNome da janela\t0\n"));
+        s.olha(&no_app("Nome da janela"));
+        assert!(!s.mudou, "o mesmo nome não escreve de novo");
+    }
+
+    #[test]
+    fn o_windows_que_desliga_nao_encerra_a_conversa() {
+        let fim = ["SessionEnd", "a", "loja"].join("\u{1f}");
+        assert!(cai_com_o_pc(&fim, true) && !cai_com_o_pc(&fim, false) && !cai_com_o_pc(&fim.replace("SessionEnd", "Stop"), true));
+    }
+
+    /// Ligado há pouco, o PC não tem um instante para a hora de antes: a tela conta pelo relógio.
+    #[test]
+    fn logo_depois_de_ligar_o_instante_nao_alcanca_o_passado() {
+        let agora = Instant::now();
+        assert!(atras(agora, 40 * 365 * 86400) < agora && atras(agora, 0) == agora && atras(agora, -5) == agora);
+        let d = depois();
+        assert_eq!(atras(d, HORA) + Duration::from_secs(HORA as u64), d);
+    }
+
+    #[test]
+    fn linha_estragada_fica_de_fora() {
+        let boa = guardada("trabalha", "a", 0, 0);
+        for r in ["", "trabalha", &boa.replace("trabalha", "zzz"), &boa.replace("app:", "x:"), &boa.replace("\ta\t", "\t\t"), &boa.replacen(&T.to_string(), "-1", 1), &boa.replacen(&T.to_string(), "99999999999", 1), boa.rsplit_once('\t').unwrap().0] { assert_eq!(abre_com(&[r.to_string()], None, 0).0.v.len(), 0, "{r}") }
+        assert_eq!(abre_com(&[boa], None, 0).0.v.len(), 1);
     }
 
     #[test]

@@ -13,7 +13,9 @@ processador, medidos com o Gerenciador de Tarefas no PC em que foi desenvolvida.
 **Uso do PC**
 - Mostra CPU, memória, placas de vídeo, internet e bateria.
 - Lista os apps que mais pesam e permite encerrá-los.
-- Liga e para o WSL.
+- Liga e para o WSL. Antes de parar, diz quantas conversas do Claude estão trabalhando nele e quantos serviços vão cair, se
+  os **Avisos do Claude Code** e os **Serviços abertos** estiverem ligados.
+- Mostra quanto resta no disco em que o WSL está e avisa uma vez quando ele está quase cheio.
 - **Ver picos** lembra o que deixou o PC lento nos últimos 7 dias, e quem foi o culpado.
 - Avisa na hora em que uma placa de vídeo falha, a tempo de você salvar tudo, e ajuda quando um monitor fica sem imagem.
 - **Liberar memória** descansa abas paradas e recolhe a memória de programas em segundo plano. Os programas continuam
@@ -23,19 +25,27 @@ processador, medidos com o Gerenciador de Tarefas no PC em que foi desenvolvida.
 
 **Som**
 - Ajusta o volume de cada app e de cada aba do navegador.
-- Troca a saída de som e o microfone.
+- Clique no nome de uma aba para ir até ela, mesmo com o navegador minimizado.
+- Troca a saída de som e o microfone. Se a chamada estiver ouvindo você por outro microfone, a ilha diz qual é.
+- Muda o brilho do monitor externo, pela barra ou com a roda do mouse. Veja [Brilho do monitor](#brilho-do-monitor).
 - Mostra a música que está tocando.
 - Avisa quando o microfone ou a câmera estão em uso e silencia o microfone. Um fone ligado depois disso também fica mudo.
 
 **Foco**
-- Tem pomodoro, lembrete de pausa e avisos de rotina.
+- Tem pomodoro, lembrete de pausa e avisos de rotina. Se a ilha fechar e abrir em até 5 minutos, o pomodoro continua.
+- **Manter a tela ligada** impede a tela de apagar e o PC de dormir por 1, 2 ou 4 horas, e depois tudo volta ao normal
+  sozinho. Fechar a ilha também encerra. Na bateria, o Windows pode apagar antes, e com 15% ou menos a ilha para e avisa.
 - **Modo jogo:** quando um jogo abre, libera memória e segura os avisos até você sair dele. Passam só o que você pedir por
   atalho, o aviso de placa de vídeo falhando, o de um microfone novo que também ficou mudo e, se o jogo não cobrir a tela em
   que a ilha está, o de memória cheia.
 
 **Claude Code**
 - Avisa quando uma sessão termina, para com erro ou espera uma resposta sua. Um clique leva até ela.
+- Com a ilha fechada, um ícone diz o que há de novo: uma pergunta para você, um erro ou uma sessão pronta.
 - Funciona com sessões do app do Claude, do terminal e do VS Code, no Windows e no WSL.
+- Se o PC reiniciar no meio, avisa quantas conversas pararam e as mostra na aba **Claude**. Um clique abre a do app do Claude; a
+  de um terminal, reabra por lá. Quem manda continuar é você.
+- Se só a ilha fechar e abrir, a lista volta como estava.
 - Mostra quanto do limite da sessão e da semana já foi usado, e quando renova. Avisa em 80%, em 95% e quando renova.
 - Não deixa o PC dormir enquanto uma sessão trabalha, por até 3 horas sem notícia dela. Na bateria, o Windows ainda pode
   suspender, e com 15% ou menos a ilha deixa.
@@ -52,6 +62,10 @@ processador, medidos com o Gerenciador de Tarefas no PC em que foi desenvolvida.
 
 **Do seu jeito**
 - Arraste a ilha para qualquer borda. Nas laterais, ela fica na vertical.
+- Se ela cobrir algo que você quer ver ou clicar, passe o mouse nela com o **Ctrl** apertado: ela some na hora e volta quando
+  o mouse sai dali.
+- **Virar uma linha fina quando cobrir uma janela**, na engrenagem, deixa só um traço no lugar dela. Pare o mouse no traço
+  para abrir. Ele fica colorido quando uma sessão do Claude espera você ou parou com erro.
 - Escolha o que aparece, a transparência, o tamanho, os cantos, um dos 8 temas e a cor de destaque.
 - Por padrão, ela não aparece quando você compartilha ou captura a tela.
 
@@ -63,6 +77,8 @@ processador, medidos com o Gerenciador de Tarefas no PC em que foi desenvolvida.
 2. Coloque o arquivo na pasta em que ele vai ficar. Se mudar de pasta depois, ligue de novo o início automático.
 3. Abra. Não há instalador, e ele não pede administrador.
 
+Não achou a ilha? Abra o programa de novo: ela mostra onde está.
+
 O programa ainda não tem assinatura digital, então o Windows pode mostrar "O Windows protegeu o computador". Para
 continuar, clique em **Mais informações** e em **Executar assim mesmo**. Se preferir não confiar em um executável
 pronto, [compile você mesmo](#compilar).
@@ -72,6 +88,21 @@ Para abrir junto com o PC, clique na engrenagem e ligue **Iniciar com o Windows*
 Precisa do Windows de 64 bits. Até agora, só foi testado no Windows 11.
 
 Quando sai uma versão nova, a ilha avisa e se atualiza com um clique.
+
+## Desinstalar
+
+A ordem importa: quem desfaz o que foi ligado é a própria ilha, então o programa sai por último.
+
+1. Se você ligou os **Avisos do Claude Code**, ligue o WSL, se usar, clique na engrenagem, abra **Programar** e desmarque a
+   opção. Espere a mensagem de que foram desligados.
+2. Na aba **Geral** da engrenagem, desmarque **Iniciar com o Windows**.
+3. Remova a extensão PC Island na página de extensões de cada navegador em que a instalou, e feche o navegador.
+4. Clique de novo na engrenagem e, em **Geral**, clique em **Fechar o app**.
+5. Apague o `pc-island.exe` e as pastas `%LOCALAPPDATA%\PC Island` e `%APPDATA%\pc-island`. Para abrir cada uma, cole o
+   caminho na barra de endereço do Explorador de Arquivos.
+
+Pode sobrar uma cópia das configurações do Claude Code, `settings.json.antes-da-ilha`, na pasta `.claude`: apague se quiser.
+No registro do Windows fica o endereço da ponte com os navegadores (`com.pcisland.abas`), que sem o programa não faz nada.
 
 ## Volume por aba
 
@@ -84,8 +115,9 @@ programa, e a ilha mostra o passo a passo em **Som > Instalar extensão**:
 
 Depois, recarregue as abas que já estavam abertas. Até agora, a extensão só foi testada no Chrome.
 
-Quando uma versão nova da ilha trouxer uma extensão nova, clique em recarregar nessa mesma página. A tela **Som** lembra
-disso enquanto a antiga estiver em uso.
+Da versão 1.7 em diante, a extensão se atualiza sozinha junto com a ilha. Ela espera o microfone e a câmera ficarem livres e
+nenhuma aba estar muda. Quem ainda tem a 1.6 ou uma anterior precisa clicar em recarregar nessa mesma página uma última vez, e
+a tela **Som** lembra disso.
 
 A extensão pede acesso a todos os sites porque ajusta o volume dentro de cada página. Ela só conversa com a ilha, no
 próprio PC, e não envia nada para a internet.
@@ -98,10 +130,13 @@ Desmarcar tira os ganchos. Para incluir o WSL, ele precisa estar ligado na hora 
 
 Sessões que já estavam abertas costumam pegar a mudança sozinhas; se alguma não avisar, abra de novo.
 
+A ilha lembra das sessões por até 2 dias, mesmo se fechar ou se o PC cair. Desmarcar os avisos apaga essa lista.
+
 ## Limites de uso do Claude
 
 Clique na engrenagem, abra **Programar** e marque **Limites de uso do Claude**. Para ver também na ilha fechada, ao lado de CPU e memória,
-marque **Limites do Claude** na aba **Mostrar**.
+marque **Limites do Claude** na aba **Mostrar**. Com duas contas, aparecem os dois números, na ordem da aba **Claude**. Com
+três ou mais, ou com a ilha na vertical, aparece só o da conta mais perto do limite.
 
 <img src="imagens/limites.png" width="366" alt="Limites de duas contas do Claude na ilha">
 
@@ -124,11 +159,37 @@ confirmação avisa o que acontece. O que é do próprio Windows, ou exige admin
 Só entram programas que esperam conexões em alguma porta. Um processo sem porta, como um `watch` de testes, não aparece.
 A ilha nunca liga o WSL para procurar.
 
+## Disco quase cheio
+
+Em **Uso**, a linha do WSL diz quanto resta no disco, se couber. Com a CPU escolhida e o WSL ligado, ela mostra o
+processador no lugar. Quando sobra pouco, com menos de 10% livres e menos de 100 GB, ou com menos de 20 GB, o disco ganha uma
+linha própria, com o tamanho do WSL e um botão. Não há nada para ligar.
+
+- **Limpar Docker** aparece se houver Docker no WSL e ele estiver ligado. A ilha mede a sobra das montagens que ninguém usa há
+  7 dias e pergunta antes de apagar. Imagens, bancos e volumes ficam. A próxima montagem de um projeto pode demorar mais.
+- **Ver o que ocupa** aparece nos outros casos e abre a tela de armazenamento do Windows.
+
+Limpar o Docker não aumenta na hora o espaço livre do Windows: o WSL reusa o que foi apagado antes de crescer. A ilha nunca
+liga o WSL para isso.
+
+## Brilho do monitor
+
+Com um monitor externo ligado, a tela **Som** ganha no fim uma linha **Brilho**, com o nome dele. Não precisa ligar nada
+na ilha. São no máximo dois monitores, e o brilho não desce de 5%.
+
+A linha só aparece se o monitor responder pelo cabo de vídeo. Se ela não aparecer, procure a opção **DDC/CI** no menu do
+próprio monitor e ligue. Com HDR ligado ela também não aparece. O brilho da tela do notebook continua com o Windows.
+
 ## PC lento e monitor sem imagem
 
 Em **Uso**, o botão **Ver picos** troca a lista de apps pelo que levou o processador ou a memória ao limite por mais de 20
 segundos. A ilha grava isso num arquivo só no seu PC; dá para desligar em **Lembrar o que deixou o PC lento**, e desligar
 apaga a lista.
+
+Quando o culpado é o WSL, a ilha diz qual projeto pesou dentro dele, tanto na lista quanto no aviso de processador cheio:
+"WSL (loja e painel), 64%". O projeto é a pasta do repositório Git em que o programa roda ou, no Docker, o nome do Compose.
+Na memória, diz quanto é cache, que o botão **Liberar cache** devolve ao Windows: "WSL, 12,7 GB, 9 de cache". Se o WSL não
+responder em poucos segundos, fica só "WSL". Vale para a distribuição padrão.
 
 Na engrenagem, a linha **Monitor sem imagem** tem dois botões. **Procurar telas** faz o Windows conferir as saídas de vídeo
 e acender o que estiver ligado. **Reiniciar o vídeo** usa o atalho Win+Ctrl+Shift+B do Windows.
@@ -159,7 +220,8 @@ cd pc-island\app
 cargo build --release
 ```
 
-O programa fica em `target\release\pc-island.exe`.
+O programa fica em `target\release\pc-island.exe`. Se a compilação avisar que falta o `rc.exe`, ele só sai sem ícone e sem
+a versão nas Propriedades; o SDK do Windows, uma opção do instalador do Visual Studio, resolve.
 
 ## Privacidade
 

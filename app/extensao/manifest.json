@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PC Island",
-  "version": "1.6",
+  "version": "1.7",
   "description": "Mostra as abas com som na PC Island e ajusta o volume de cada uma. Não envia nada para a internet.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoZAYf5pDWnn8YcI7zdF1naJW5CrQodcoIjTwVF48yiRNDgllMicBXH8J+bLvY+BJwedM0tny10aXvzVcTOAJ4K3zenkoXeX4mXVZy3afISGHVkgL//eptTmdp+deKyr9n7DDA6wwwsldV8bb+u2tobmeAXQ5eF/Lis++HkbhosgmNabbXSsuMIBHCWgKf8QoJviXmes/wBVLezf8N1/L9jYrCasKvb4Y6b19YCr+IDNeoFpgoCt+HtHyhbR6+rW+EuG2ayEAENwulI6EVAe3JsnmUyE+PJ8jObancDnh9c5bAP/m0CkHUUR2vVZULImpjuEXbLMHHFLX5Cmz56jLlQIDAQAB",
   "minimum_chrome_version": "114",

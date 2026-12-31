@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 pub enum Tipo { Cpu, Memoria }
 
 /// `quem` traz até dois programas: no processador, com a parte média do PC inteiro (%); na memória, com o máximo em GB.
-/// Vazio quando nenhum se destacou. `segundos` cresce enquanto o pico continua.
+/// Vazio quando nenhum se destacou. `segundos` cresce enquanto o pico continua. `dentro` conta o que pesava no WSL, se ele
+/// for um deles: no processador, até dois projetos e a parte de cada um (%); na memória, quanto era cache (GB).
 #[derive(Clone, PartialEq, Debug)]
-pub struct Pico { pub inicio: i64, pub segundos: u32, pub tipo: Tipo, pub maximo: f32, pub quem: Vec<(String, f32)> }
+pub struct Pico { pub inicio: i64, pub segundos: u32, pub tipo: Tipo, pub maximo: f32, pub quem: Vec<(String, f32)>, pub dentro: Vec<(String, f32)> }
 
 /// O que fazer depois de um tique: nada, medir os programas, ou esquecer a medida anterior porque não há mais pico.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -26,6 +27,8 @@ const SALTO: i64 = 30;
 /// Um susto de poucos segundos não vale uma olhada nos programas.
 const ESPERA: i64 = 4;
 const MAX: usize = 40;
+/// Um nome maior que isto no arquivo é lixo. Uma pasta do Linux pode ter até 255 letras: ao gravar, corta.
+const NOME: usize = 80;
 const VALIDADE: i64 = 7 * 86400;
 /// Abaixo disto ninguém leva a culpa: 10% do PC, ou 0,3 GB. Vale também para o alerta.
 pub const CULPA: [f32; 2] = [10.0, 0.3];
@@ -34,10 +37,14 @@ pub const CULPA: [f32; 2] = [10.0, 0.3];
 fn ritmo(idade: i64) -> i64 { match idade { ..60 => 10, 60..600 => 30, _ => 120 } }
 
 /// Um episódio em andamento. Só vira pico (`aberto`) depois de `MINIMO`.
-struct Vigia { inicio: i64, alto: i64, baixos: u32, altos: u32, total: u32, maximo: f32, aberto: bool, tempo: f32, somas: Vec<(String, f32)> }
+struct Vigia { inicio: i64, alto: i64, baixos: u32, altos: u32, total: u32, maximo: f32, aberto: bool, tempo: f32, somas: Vec<(String, f32)>,
+    /// Quanto o WSL pesava na última vez em que se perguntou o que há dentro dele, e a resposta.
+    pediu: f32, dentro: Vec<(String, f32)>,
+    /// A pergunta deste pico ainda não voltou.
+    espera: bool }
 
 impl Vigia {
-    fn novo(v: f32, agora: i64) -> Self { Vigia { inicio: agora, alto: agora, baixos: 0, altos: 1, total: 1, maximo: v, aberto: false, tempo: 0.0, somas: Vec::new() } }
+    fn novo(v: f32, agora: i64) -> Self { Vigia { inicio: agora, alto: agora, baixos: 0, altos: 1, total: 1, maximo: v, aberto: false, tempo: 0.0, somas: Vec::new(), pediu: 0.0, dentro: Vec::new(), espera: false } }
 
     /// O que mais pesou, e o segundo se chegar à metade dele.
     fn quem(&self, i: usize) -> Vec<(String, f32)> {
@@ -45,6 +52,9 @@ impl Vigia {
         let Some(maior) = self.somas.first().map(|s| s.1 / div).filter(|m| *m >= CULPA[i]) else { return Vec::new() };
         self.somas.iter().take(2).map(|(n, s)| (n.clone(), s / div)).filter(|s| s.1 * 2.0 >= maior).collect()
     }
+
+    /// Quanto o WSL pesa, se for quem mais pesa.
+    fn wsl(&self, i: usize) -> Option<f32> { self.quem(i).first().filter(|q| q.0 == "WSL").map(|q| q.1) }
 }
 
 #[derive(Default)]
@@ -108,7 +118,7 @@ impl Picos {
             g.aberto = true;
             // Guarda já, e de novo no fim: se o PC travar de vez, é este que a pessoa vai querer ver.
             self.grava = true;
-            let p = Pico { inicio: g.inicio, segundos: 0, tipo, maximo: v, quem: g.quem(i) };
+            let p = Pico { inicio: g.inicio, segundos: 0, tipo, maximo: v, quem: g.quem(i), dentro: g.dentro.clone() };
             let onde = self.lista.iter().position(|x| x.inicio <= p.inicio).unwrap_or(self.lista.len());
             self.lista.insert(onde, p);
             // Sai o mais velho, mas nunca um que ainda está acontecendo.
@@ -154,6 +164,28 @@ impl Picos {
         }
     }
 
+    /// Vale perguntar ao WSL o que pesa dentro dele? Só com o pico confirmado e por culpa dele: uma vez no processador, e na
+    /// memória de novo a cada GB a mais.
+    pub fn quer_dentro(&mut self) -> Option<Tipo> {
+        for (i, g) in self.vigias.iter_mut().enumerate() {
+            let Some((g, v)) = g.as_mut().filter(|g| g.aberto && g.baixos == 0).and_then(|g| g.wsl(i).map(|v| (g, v))) else { continue };
+            if g.pediu == 0.0 || TIPOS[i].0 == Tipo::Memoria && v >= g.pediu + 1.0 { (g.pediu, g.espera) = (v, true); return Some(TIPOS[i].0) }
+        }
+        None
+    }
+
+    /// A resposta do WSL, pedida por aqui ou por um alerta, que pode chegar antes de o pico se confirmar.
+    pub fn chegou_dentro(&mut self, tipo: Tipo, v: Vec<(String, f32)>) {
+        let i = TIPOS.iter().position(|t| t.0 == tipo).unwrap_or(0);
+        let Some(g) = self.vigias[i].as_mut() else { return };
+        // A de um alerta só vale se ainda não há outra: o cache de agora não é o de quando a memória chegou ao máximo.
+        if !std::mem::take(&mut g.espera) && !g.dentro.is_empty() || v.is_empty() { return }
+        if g.pediu == 0.0 { g.pediu = g.wsl(i).unwrap_or(CULPA[i]) }
+        g.dentro = v.clone();
+        // Guarda já, como o pico: o PC pode travar antes do fim.
+        if let Some(p) = self.registro(i) { p.dentro = v; self.grava = true }
+    }
+
     /// Esquece tudo, também o que está acontecendo, e deixa o arquivo para ser apagado.
     pub fn esquece(&mut self) { *self = Picos { grava: true, ..Default::default() } }
 
@@ -186,9 +218,12 @@ fn soma<'a>(v: &'a mut Vec<(String, f32)>, nome: &str) -> &'a mut f32 {
     &mut v[n].1
 }
 
-/// Início, duração, tipo e máximo; depois, valor e nome de cada programa. Separados por tabulação, que nenhum nome tem.
+/// Início, duração, tipo e máximo; depois, valor e nome de cada programa, e do que há dentro do WSL, com ">" na frente do
+/// nome. Separados por tabulação, que nenhum nome tem.
 fn linha(p: &Pico) -> String {
-    let quem: String = p.quem.iter().map(|(n, v)| format!("\t{v:.1}\t{}", n.replace(|c: char| c.is_control(), " "))).collect();
+    let campo = |d: &str, (n, v): &(String, f32)| format!("\t{v:.1}\t{d}{}", n.replace(|c: char| c.is_control(), " ").chars().take(NOME - 1).collect::<String>());
+    let dentro = p.dentro.iter().filter(|_| p.quem.iter().any(|q| q.0 == "WSL"));
+    let quem: String = p.quem.iter().map(|q| campo("", q)).chain(dentro.map(|q| campo(">", q))).collect();
     format!("{}\t{}\t{}\t{:.1}{quem}\n", p.inicio, p.segundos, if p.tipo == Tipo::Cpu { "cpu" } else { "memoria" }, p.maximo)
 }
 
@@ -198,13 +233,15 @@ fn da_linha(l: &str) -> Option<Pico> {
     let segundos = c.next()?.parse().ok()?;
     let tipo = match c.next()? { "cpu" => Tipo::Cpu, "memoria" => Tipo::Memoria, _ => return None };
     let maximo = c.next()?.parse().ok().filter(|m| (0.0..=100.0).contains(m))?;
-    let mut quem = Vec::new();
+    let (mut quem, mut dentro) = (Vec::new(), Vec::new());
     while let Some(v) = c.next() {
-        let nome = c.next().filter(|n| !n.trim().is_empty() && n.chars().count() <= 80)?;
-        quem.push((nome.into(), v.parse().ok().filter(|v| (0.0..1e5).contains(v))?));
+        let nome = c.next().filter(|n| !n.trim().is_empty() && n.chars().count() <= NOME)?;
+        let v = v.parse().ok().filter(|v| (0.0..1e5).contains(v))?;
+        match nome.strip_prefix('>') { Some(n) => dentro.push((n.into(), v)), None => quem.push((nome.into(), v)) }
     }
     quem.truncate(2);
-    Some(Pico { inicio, segundos, tipo, maximo, quem })
+    dentro.truncate(2);
+    Some(Pico { inicio, segundos, tipo, maximo, quem, dentro })
 }
 
 fn arquivo() -> Option<PathBuf> { Some(crate::abas::pasta()?.join("picos.txt")) }
@@ -230,7 +267,7 @@ pub(crate) fn grava_em(a: &Path, t: &str) -> std::io::Result<()> {
 }
 
 /// Sem nada para lembrar, o arquivo some, com o que uma gravação interrompida possa ter deixado ao lado.
-fn guarda_em(a: &Path, t: &str) {
+pub(crate) fn guarda_em(a: &Path, t: &str) {
     if !t.is_empty() { let _ = grava_em(a, t); return }
     for a in [a.to_path_buf(), a.with_extension("tmp")] { let _ = std::fs::remove_file(a); }
 }
@@ -258,6 +295,9 @@ fn hora(t: i64, agora: i64, fuso: i64) -> String {
     }
 }
 
+/// Quantos GB inteiros são cache, para dizer ao lado do total. Pouco não vale a pena dizer.
+pub fn cache(cache: f32, total: f32) -> Option<u32> { (cache >= 1.0).then(|| cache.round().min(total.floor()) as u32).filter(|n| *n > 0) }
+
 impl Pico {
     /// "Processador em 99% por 2 min".
     pub fn titulo(&self) -> String { format!("{} em {:.0}% por {}", if self.tipo == Tipo::Cpu { "Processador" } else { "Memória" }, self.maximo, duracao(self.segundos)) }
@@ -265,7 +305,18 @@ impl Pico {
     /// "Antivírus do Windows, 61%", com o segundo depois de um ponto, se houver.
     pub fn detalhe(&self) -> String {
         if self.quem.is_empty() { return "Nenhum programa se destacou".into() }
-        self.quem.iter().map(|(n, v)| if self.tipo == Tipo::Cpu { format!("{n}, {v:.0}%") } else { format!("{n}, {} GB", crate::num(*v, 1)) }).collect::<Vec<_>>().join("; ")
+        self.quem.iter().map(|(n, v)| {
+            let (a, b) = if n == "WSL" { self.do_wsl(*v) } else { Default::default() };
+            if self.tipo == Tipo::Cpu { format!("{n}{a}, {v:.0}%") } else { format!("{n}, {} GB{b}", crate::num(*v, 1)) }
+        }).collect::<Vec<_>>().join("; ")
+    }
+
+    /// " (loja e painel)", para depois do nome, e ", 9 de cache", para o fim. Com outro programa na linha só cabe um projeto.
+    fn do_wsl(&self, v: f32) -> (String, String) {
+        let Some(d) = self.dentro.first() else { return Default::default() };
+        if self.tipo == Tipo::Memoria { return (String::new(), cache(d.1, v).map_or(String::new(), |n| format!(", {n} de cache"))) }
+        let nomes: Vec<String> = self.dentro.iter().take(3 - self.quem.len().min(2)).map(|d| crate::claude::corta(&d.0, 18)).collect();
+        (format!(" ({})", nomes.join(" e ")), String::new())
     }
 
     /// Quando começou, na hora local.
@@ -273,10 +324,12 @@ impl Pico {
 }
 
 fn exemplo(agora: i64) -> Vec<Pico> {
-    let p = |ha: i64, segundos, tipo, maximo, quem: &[(&str, f32)]| Pico { inicio: agora - ha, segundos, tipo, maximo, quem: quem.iter().map(|q| (q.0.into(), q.1)).collect() };
+    let p = |ha: i64, segundos, tipo, maximo, quem: &[(&str, f32)]| Pico { inicio: agora - ha, segundos, tipo, maximo, quem: quem.iter().map(|q| (q.0.into(), q.1)).collect(), dentro: Vec::new() };
+    let dentro = |p: Pico, d: &[(&str, f32)]| Pico { dentro: d.iter().map(|q| (q.0.into(), q.1)).collect(), ..p };
     vec![
         p(1500, 130, Tipo::Cpu, 99.0, &[("Antivírus do Windows", 61.0)]),
-        p(9000, 1260, Tipo::Memoria, 95.0, &[("WSL", 11.8), ("Google Chrome", 6.4)]),
+        dentro(p(9000, 1260, Tipo::Memoria, 95.0, &[("WSL", 11.8), ("Google Chrome", 6.4)]), &[("cache", 8.2)]),
+        dentro(p(20_000, 240, Tipo::Cpu, 97.0, &[("WSL", 64.0)]), &[("loja", 61.0), ("painel", 32.0)]),
         p(90_000, 45, Tipo::Cpu, 92.0, &[]),
         p(200_000, 4800, Tipo::Cpu, 100.0, &[("Blender", 88.0)]),
     ]
@@ -430,6 +483,70 @@ mod testes {
     }
 
     #[test]
+    fn pergunta_ao_wsl_uma_vez_por_pico() {
+        let v = |n: &str| vec![(n.to_string(), 60.0)];
+        let mut c = Pc::novo();
+        c.roda(20, 99.0, 50.0, &[("WSL", 64.0, 9.0)]);
+        assert_eq!(c.p.quer_dentro(), None, "ainda não se confirmou");
+        c.roda(2, 99.0, 50.0, &[("WSL", 64.0, 9.0)]);
+        assert_eq!([c.p.quer_dentro(), c.p.quer_dentro()], [Some(Tipo::Cpu), None]);
+        c.p.a_gravar();
+        c.p.chegou_dentro(Tipo::Cpu, vec![]);
+        assert!(c.p.a_gravar().is_none(), "sem resposta nada muda");
+        c.p.chegou_dentro(Tipo::Cpu, v("loja"));
+        assert_eq!(c.p.lista()[0].detalhe(), "WSL (loja), 64%");
+        assert!(c.p.a_gravar().is_some_and(|t| t.contains("\t60.0\t>loja")), "guarda antes que o PC trave");
+        c.roda(600, 99.0, 50.0, &[("WSL", 64.0, 9.0)]);
+        assert_eq!(c.p.quer_dentro(), None);
+        // Outro pico, outra pergunta; a resposta de um alerta, antes de ele se confirmar, já serve.
+        c.roda(20, 5.0, 50.0, &[]).roda(16, 99.0, 50.0, &[("WSL", 64.0, 9.0)]);
+        c.p.chegou_dentro(Tipo::Cpu, v("painel"));
+        c.roda(10, 99.0, 50.0, &[("WSL", 64.0, 9.0)]);
+        assert_eq!((c.p.quer_dentro(), c.p.lista()[0].dentro.clone(), c.p.lista()[1].dentro.clone()), (None, v("painel"), v("loja")));
+        // Sem ser culpa do WSL, não pergunta.
+        c.roda(20, 5.0, 50.0, &[]).roda(60, 99.0, 50.0, &[("Blender", 80.0, 1.0), ("WSL", 15.0, 9.0)]);
+        assert_eq!(c.p.quer_dentro(), None);
+        c.roda(20, 5.0, 50.0, &[]);
+        c.p.chegou_dentro(Tipo::Cpu, v("tarde"));
+        assert!(c.p.lista()[0].dentro.is_empty(), "o pico já acabou");
+    }
+
+    #[test]
+    fn o_cache_acompanha_a_memoria_que_cresce() {
+        let mut c = Pc::novo();
+        let cache = |c: &mut Pc, gb| c.p.chegou_dentro(Tipo::Memoria, vec![("cache".into(), gb)]);
+        c.roda(30, 10.0, 93.0, &[("WSL", 1.0, 9.0)]);
+        assert_eq!([c.p.quer_dentro(), c.p.quer_dentro()], [Some(Tipo::Memoria), None]);
+        cache(&mut c, 5.0);
+        c.roda(30, 10.0, 93.0, &[("WSL", 1.0, 9.9)]);
+        assert_eq!(c.p.quer_dentro(), None);
+        c.roda(30, 10.0, 93.0, &[("WSL", 1.0, 12.7)]);
+        assert_eq!(c.p.quer_dentro(), Some(Tipo::Memoria));
+        cache(&mut c, 9.2);
+        assert_eq!(c.p.lista()[0].detalhe(), "WSL, 12,7 GB, 9 de cache");
+    }
+
+    #[test]
+    fn o_cache_e_o_da_hora_do_maximo() {
+        let mut c = Pc::novo();
+        let cache = |c: &mut Pc, gb| c.p.chegou_dentro(Tipo::Memoria, vec![("cache".into(), gb)]);
+        c.roda(30, 10.0, 93.0, &[("WSL", 1.0, 12.7)]);
+        assert_eq!(c.p.quer_dentro(), Some(Tipo::Memoria));
+        cache(&mut c, 9.2);
+        // Liberou o cache, a memória baixou sem o pico acabar, e subiu de novo: o aviso traz o cache de agora.
+        c.roda(30, 10.0, 83.0, &[("WSL", 1.0, 5.0)]).roda(20, 10.0, 93.0, &[("WSL", 1.0, 6.0)]);
+        cache(&mut c, 1.2);
+        assert_eq!(c.p.lista()[0].detalhe(), "WSL, 12,7 GB, 9 de cache");
+    }
+
+    #[test]
+    fn um_nome_comprido_nao_perde_o_pico() {
+        let p = Pico { inicio: T, segundos: 60, tipo: Tipo::Cpu, maximo: 99.0, quem: vec![("WSL".into(), 64.0)], dentro: vec![("ã".repeat(200), 60.0)] };
+        let v = Picos::do_texto(&linha(&p), T);
+        assert_eq!(v.lista().iter().map(Pico::detalhe).collect::<Vec<_>>(), [p.detalhe()]);
+    }
+
+    #[test]
     fn os_dois_ao_mesmo_tempo() {
         let mut c = Pc::novo();
         let (calmo, forte) = ([("Velho", 50.0, 9.0)], [("Novo", 90.0, 1.0)]);
@@ -479,6 +596,9 @@ mod testes {
         assert_eq!(Picos::do_texto(&t.replace('\n', "\r\n"), T).lista(), v);
         assert_eq!(Picos::do_texto(&t.lines().rev().map(|l| format!("{l}\n")).collect::<String>(), T).lista(), v, "fora de ordem");
         assert_eq!(Picos::do_texto(&t, T + VALIDADE - 5000).lista(), &v[..1], "os velhos ficam para trás");
+        v[2].quem[0].0 = "Blender".into();
+        assert!(!linha(&v[2]).contains("loja"), "sem o WSL na linha, os projetos dele não ficam no disco");
+        v[2].quem[0].0 = "WSL".into();
 
         let d = std::env::temp_dir().join(format!("pc-island-picos-{}", std::process::id()));
         let arq = d.join("sub").join("picos.txt");
@@ -486,7 +606,7 @@ mod testes {
         for _ in 0..2 { grava_em(&arq, &t).unwrap(); }
         assert_eq!((Picos::do_texto(&le_de(&arq), T).lista(), arq.with_extension("tmp").exists()), (&v[..], false));
         std::fs::write(&arq, [b"\xff\xfe\0\0lixo\n".as_slice(), &t.as_bytes()[..t.len() - 9]].concat()).unwrap();
-        assert_eq!(Picos::do_texto(&le_de(&arq), T).lista(), &v[..3], "o lixo e a linha cortada ficam de fora");
+        assert_eq!(Picos::do_texto(&le_de(&arq), T).lista(), &v[..4], "o lixo e a linha cortada ficam de fora");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -561,8 +681,14 @@ mod testes {
     #[test]
     fn frases() {
         let v = exemplo(T);
-        assert_eq!(v.iter().map(Pico::titulo).collect::<Vec<_>>(), ["Processador em 99% por 2 min", "Memória em 95% por 21 min", "Processador em 92% por 45 s", "Processador em 100% por 1 h 20 min"]);
-        assert_eq!([v[0].detalhe(), v[1].detalhe()], ["Antivírus do Windows, 61%", "WSL, 11,8 GB; Google Chrome, 6,4 GB"]);
+        assert_eq!(v.iter().map(Pico::titulo).collect::<Vec<_>>(), ["Processador em 99% por 2 min", "Memória em 95% por 21 min", "Processador em 97% por 4 min", "Processador em 92% por 45 s", "Processador em 100% por 1 h 20 min"]);
+        assert_eq!([v[0].detalhe(), v[1].detalhe(), v[2].detalhe()], ["Antivírus do Windows, 61%", "WSL, 11,8 GB, 8 de cache; Google Chrome, 6,4 GB", "WSL (loja e painel), 64%"]);
+        let mut p = v[2].clone();
+        p.quem.push(("Blender".into(), 40.0));
+        assert_eq!(p.detalhe(), "WSL (loja), 64%; Blender, 40%", "com outro programa, só o maior projeto");
+        (p.dentro, p.quem) = (vec![], vec![("WSL".into(), 64.0)]);
+        assert_eq!(p.detalhe(), "WSL, 64%", "sem resposta");
+        assert_eq!([(9.1, 12.7), (12.6, 12.7), (0.99, 9.0), (1.4, 1.5), (3.0, 0.5)].map(|(c, t)| cache(c, t)), [Some(9), Some(12), None, Some(1), None], "nunca mais que o total");
         assert_eq!([59, 60, 89, 90, 3599, 7200].map(duracao), ["59 s", "1 min", "1 min", "2 min", "1 h", "2 h"]);
         let h = |ha: i64| hora(T - ha, T, -10800);
         assert_eq!([h(1080), h(37800), h(37801), h(86400), h(2 * 86400), h(6 * 86400), h(7 * 86400)], ["10:12", "0:00", "ontem 23:59", "ontem 10:30", "seg 10:30", "qui 10:30", "há 7 dias, 10:30"]);

@@ -24,7 +24,7 @@ pub struct Lido { pub wsl: Option<Vec<Conta>>, pub windows: Option<Vec<Conta>>, 
 pub enum Leitura { Tudo, SoWsl, Guardado }
 
 /// Segundos desde 1970 de uma data como "2026-12-30T16:40:00+00:00".
-fn instante(s: &str) -> Option<i64> {
+pub(crate) fn instante(s: &str) -> Option<i64> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
     let (a, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
     let fuso = match s.get(19..).map(|f| f.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit())) {
@@ -244,8 +244,9 @@ pub fn le_tudo(s: &Saida, l: Leitura) {
     });
 }
 
-/// "Claude", "Claude 2"..., pelo número da conta (`Conta::n`), e não pelo lugar na lista: o mesmo nome na aba e na ilha fechada.
-pub fn rotulo(n: usize) -> String { if n == 0 { "Claude".into() } else { format!("Claude {}", n + 1) } }
+/// "Claude 1", "Claude 2"..., pelo número da conta (`Conta::n`), e não pelo lugar na lista: o mesmo nome na aba e na ilha
+/// fechada. Sem outra conta para confundir (`varias`), a primeira é só "Claude".
+pub fn rotulo(n: usize, varias: bool) -> String { if n == 0 && !varias { "Claude".into() } else { format!("Claude {}", n + 1) } }
 
 /// O limite que interessa na ilha fechada: o da sessão, a não ser que outro esteja mais perto de acabar.
 pub fn principal(c: &Conta) -> Option<f32> {
@@ -331,7 +332,7 @@ impl Vigia {
                 j.acabou = true;
                 if j.aviso > 0 { voltou.push(j.limite.clone()) }
             }
-            if !voltou.is_empty() { r.push(Recado { titulo: format!("{} renovou", rotulo(c.n)), texto: liberado(c, &voltou, hoje) }) }
+            if !voltou.is_empty() { r.push(Recado { titulo: format!("{} renovou", rotulo(c.n, contas.len() > 1)), texto: liberado(c, &voltou, hoje) }) }
             if !subiu.is_empty() { r.push(encheu(contas, n, subiu, hoje, fuso)) }
         }
         r
@@ -355,10 +356,10 @@ fn liberado(c: &Conta, voltou: &[String], hoje: i64) -> String {
 fn encheu(contas: &[Conta], n: usize, mut subiu: Vec<&Limite>, hoje: i64, fuso: i64) -> Recado {
     subiu.sort_by(|a, b| b.pct.total_cmp(&a.pct));
     let (pior, varios) = (subiu[0], subiu.len() > 1);
-    let eu = rotulo(contas[n].n);
+    let eu = rotulo(contas[n].n, contas.len() > 1);
     let titulo = if varios { format!("{eu}: {}", subiu.iter().map(|l| format!("{} {:.0}%", dito(&l.nome), l.pct)).collect::<Vec<_>>().join(", ")) } else { format!("{eu} em {:.0}% da {}", pior.pct, dito(&pior.nome)) };
     let mut partes: Vec<String> = pior.volta.map(|t| { let q = quando(t, hoje, fuso); if varios { format!("{} renova {q}", maiuscula(&dito(&pior.nome))) } else { format!("Renova {q}") } }).into_iter().collect();
-    if let Some(o) = saida(contas, n, hoje) { partes.push(format!("{} tem mais folga", rotulo(contas[o].n))) }
+    if let Some(o) = saida(contas, n, hoje) { partes.push(format!("{} tem mais folga", rotulo(contas[o].n, true))) }
     if partes.is_empty() { partes.push("Está perto do limite".into()) }
     Recado { titulo, texto: partes.join(". ") }
 }
@@ -379,6 +380,12 @@ fn exemplo() -> Vec<Conta> {
         Conta { id: "b".into(), nome: "conta-trabalho".into(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje() - 180, limites: vec![l("Sessão", 12.0, 2), l("Semana", 87.0, 90)], n: 1 },
         Conta { id: "c".into(), nome: "conta-antiga".into(), email: String::new(), perfil: String::new(), onde: "Windows", lido: 0, limites: vec![], n: 2 },
     ]
+}
+
+/// Uma conta com a sessão nesse tanto; `None` para a que saiu do login.
+#[cfg(test)]
+pub fn conta_de_teste(n: usize, pct: Option<f32>) -> Conta {
+    Conta { id: n.to_string(), nome: String::new(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje(), limites: pct.map(|pct| Limite { nome: "Sessão".into(), pct, volta: None }).into_iter().collect(), n }
 }
 
 #[cfg(test)]
@@ -538,7 +545,7 @@ mod testes {
     fn varias_contas_e_a_que_some() {
         let mut v = Vigia::default();
         let (a, b, z) = (conta("a", H, &[("Sessão", 20.0, 100), ("Semana", 50.0, 8250)]), conta("b", H, &[("Sessão", 82.0, 190), ("Semana", 40.0, 8250)]), conta("z", 0, &[]));
-        assert_eq!(diz(&mut v, 0, &[a.clone(), b.clone(), z.clone()]), ["Claude 2 em 82% da sessão | Renova às 13:40. Claude tem mais folga"]);
+        assert_eq!(diz(&mut v, 0, &[a.clone(), b.clone(), z.clone()]), ["Claude 2 em 82% da sessão | Renova às 13:40. Claude 1 tem mais folga"]);
         // Some, perde os limites, muda de número e volta: nada se repete.
         for contas in [vec![a.clone()], vec![], vec![a.clone(), Conta { limites: vec![], ..b.clone() }], vec![b.clone(), a.clone()], vec![a.clone(), b.clone()]] { assert_eq!(diz(&mut v, 1, &contas), NADA) }
         // Volta com números velhos, da janela anterior ou desta: não desfazem o que já se sabia.
@@ -568,7 +575,7 @@ mod testes {
         assert_eq!(Vigia::default().ve(&exemplo()).len(), 1);
     }
     /// Os números e os lugares das contas, como "id=número".
-    fn numeros(v: &[Conta]) -> String { v.iter().map(|c| format!("{}={}", c.id, rotulo(c.n))).collect::<Vec<_>>().join(", ") }
+    fn numeros(v: &[Conta]) -> String { v.iter().map(|c| format!("{}={}", c.id, rotulo(c.n, v.len() > 1))).collect::<Vec<_>>().join(", ") }
     /// Uma leitura com o que veio de cada lado; `None` é o lado que não respondeu.
     fn lidas(wsl: Option<&[&Conta]>, windows: Option<&[&Conta]>) -> Lido { let v = |l: Option<&[&Conta]>| l.map(|l| l.iter().map(|c| (*c).clone()).collect()); Lido { wsl: v(wsl), windows: v(windows), falta: false, perguntou: true } }
 
@@ -576,17 +583,17 @@ mod testes {
     fn o_wsl_que_chega_depois_nao_troca_os_nomes() {
         let (w, x) = (conta("w", H, &[("Sessão", 10.0, 60)]), conta("x", H, &[("Sessão", 20.0, 60)]));
         let mut o = vec![];
-        assert_eq!(numeros(&junta(vec![], lidas(Some(&[&w]), Some(&[&x])), &mut o)), "w=Claude, x=Claude 2");
+        assert_eq!(numeros(&junta(vec![], lidas(Some(&[&w]), Some(&[&x])), &mut o)), "w=Claude 1, x=Claude 2");
         // A ilha reabre com a ordem que estava nas preferências, e antes do WSL.
         let mut o = le_ordem(&o.join(","));
         let r = junta(vec![], lidas(None, Some(&[&x])), &mut o);
         assert_eq!(numeros(&r), "x=Claude 2");
-        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), None), &mut o)), "w=Claude, x=Claude 2");
+        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), None), &mut o)), "w=Claude 1, x=Claude 2");
         // Sem ordem guardada, quem chega primeiro é o primeiro, e continua sendo.
         let mut o = vec![];
         let r = junta(vec![], lidas(None, Some(&[&x])), &mut o);
         let r = junta(r, lidas(Some(&[&w]), None), &mut o);
-        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), Some(&[&x])), &mut o)), "x=Claude, w=Claude 2");
+        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), Some(&[&x])), &mut o)), "x=Claude 1, w=Claude 2");
     }
     #[test]
     fn o_wsl_que_cai_nao_leva_a_conta() {
@@ -596,14 +603,14 @@ mod testes {
         assert_eq!(v.ve_em(&r, H, -10800).len(), 1);
         let (x, antes) = (Conta { lido: H + 600, ..x }, o.clone());
         let r = junta(r, lidas(None, Some(&[&x])), &mut o);
-        assert_eq!((numeros(&r).as_str(), r[0].lido, r[0].limites[0].pct, r[1].lido), ("w=Claude, x=Claude 2", H, 85.0, H + 600));
+        assert_eq!((numeros(&r).as_str(), r[0].lido, r[0].limites[0].pct, r[1].lido), ("w=Claude 1, x=Claude 2", H, 85.0, H + 600));
         assert_eq!(o, antes);
         // Números velhos guardados não são notícia, nem quando o WSL volta igual.
         assert_eq!(v.ve_em(&r, H + 600, -10800), []);
         let r = junta(r, lidas(Some(&[&w]), None), &mut o);
-        assert_eq!((numeros(&r).as_str(), v.ve_em(&r, H + 660, -10800)), ("w=Claude, x=Claude 2", vec![]));
+        assert_eq!((numeros(&r).as_str(), v.ve_em(&r, H + 660, -10800)), ("w=Claude 1, x=Claude 2", vec![]));
         // O lado do Windows que não deu para ler também não leva a conta dele.
-        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), None), &mut o)), "w=Claude, x=Claude 2");
+        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), None), &mut o)), "w=Claude 1, x=Claude 2");
     }
     #[test]
     fn perfil_que_nao_deu_para_ler_nao_leva_a_conta() {
@@ -612,17 +619,17 @@ mod testes {
         let (bom, outro) = (format!("#perfil .claude\n{J}\n"), format!("#perfil .claude-b\n{}\n", J.replace("u1", "u9")));
         let mut o = vec![];
         let mut r = junta(vec![], le(&format!("{bom}{outro}")), &mut o);
-        assert_eq!(numeros(&r), "u1=Claude, u9=Claude 2, x=Claude 3");
+        assert_eq!(numeros(&r), "u1=Claude 1, u9=Claude 2, x=Claude 3");
         // Pela metade ou vazio, com o outro perfil bom ou sem ele: os nomes ficam, e na volta ninguém trocou.
         let antes = o.clone();
         for ruim in [&J[..400], ""] { for resto in [outro.as_str(), ""] {
             r = junta(r, le(&format!("#perfil .claude\n{ruim}\n{resto}")), &mut o);
-            assert_eq!((numeros(&r).as_str(), &o), ("u1=Claude, u9=Claude 2, x=Claude 3", &antes), "{ruim:?} {resto:?}");
+            assert_eq!((numeros(&r).as_str(), &o), ("u1=Claude 1, u9=Claude 2, x=Claude 3", &antes), "{ruim:?} {resto:?}");
         } }
         r = junta(r, le(&format!("{bom}{outro}")), &mut o);
-        assert_eq!(numeros(&r), "u1=Claude, u9=Claude 2, x=Claude 3");
+        assert_eq!(numeros(&r), "u1=Claude 1, u9=Claude 2, x=Claude 3");
         // Arquivo bom e sem conta é de quem saiu.
-        assert_eq!(numeros(&junta(r, le(&format!("#perfil .claude\n{{}}\n{outro}")), &mut o)), "u9=Claude, x=Claude 2");
+        assert_eq!(numeros(&junta(r, le(&format!("#perfil .claude\n{{}}\n{outro}")), &mut o)), "u9=Claude 1, x=Claude 2");
     }
     #[test]
     fn a_conta_que_saiu_devolve_o_numero() {
@@ -630,12 +637,12 @@ mod testes {
         let (a, b, z) = (c("a"), c("b"), c("z"));
         let mut o = vec![];
         let r = junta(vec![], lidas(Some(&[&a, &b]), Some(&[&z])), &mut o);
-        assert_eq!(numeros(&r), "a=Claude, b=Claude 2, z=Claude 3");
+        assert_eq!(numeros(&r), "a=Claude 1, b=Claude 2, z=Claude 3");
         let r = junta(r, lidas(Some(&[&b]), Some(&[&z])), &mut o);
-        assert_eq!((numeros(&r).as_str(), o.len()), ("b=Claude, z=Claude 2", 2));
+        assert_eq!((numeros(&r).as_str(), o.len()), ("b=Claude 1, z=Claude 2", 2));
         // Quem volta vai para o fim.
         let r = junta(r, lidas(Some(&[&a, &b]), Some(&[&z])), &mut o);
-        assert_eq!(numeros(&r), "b=Claude, z=Claude 2, a=Claude 3");
+        assert_eq!(numeros(&r), "b=Claude 1, z=Claude 2, a=Claude 3");
         let r = junta(r, lidas(Some(&[]), Some(&[&z])), &mut o);
         assert_eq!((numeros(&r).as_str(), o), ("z=Claude", vec![marca("z")]));
     }

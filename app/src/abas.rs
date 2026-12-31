@@ -14,6 +14,7 @@ use windows::Win32::System::Pipes::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE};
 use windows::Win32::System::IO::*;
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
 const ID: &str = "fdihpdmdogjbgmdajkdeioamjbclidbg";
 /// A mesma extensão, instalada pela Chrome Web Store. A loja dá outro ID.
@@ -39,17 +40,21 @@ pub struct Aba { pub conexao: u32, pub id: i64, pub titulo: String, pub vol: Vol
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Descanso { Esperando, Feito(usize) }
 
-struct Ligacao { n: u32, cano: Arc<Cano>, id: String, navegador: String, versao: String, abas: Vec<Aba>, paradas: Option<usize>, descanso: Option<Descanso> }
+struct Ligacao { n: u32, cano: Arc<Cano>, id: String, navegador: String, versao: String, abas: Vec<Aba>, paradas: Option<usize>, descanso: Option<Descanso>,
+    /// A ilha já mandou esta ligação recarregar a extensão.
+    renova: bool }
 impl Ligacao {
     /// Só desde a 1.6 a extensão descansa abas sem perder um envio no meio ou um trabalho por salvar. Às antigas não se pede.
-    fn descansa(&self) -> bool {
-        let mut v = self.versao.split('.').map(|x| x.parse().unwrap_or(0u32));
-        (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (1, 6)
-    }
+    fn descansa(&self) -> bool { !mais_velha(&self.versao, "1.6") }
+    /// Só desde a 1.7 a extensão mostra uma aba, e a instalada à mão se recarrega quando a ilha manda.
+    fn leva(&self) -> bool { !mais_velha(&self.versao, "1.7") }
+    fn se_renova(&self, nova: &str) -> bool { self.id == ID && self.leva() && mais_velha(&self.versao, nova) }
 }
 
 #[derive(Clone, Default)]
-pub struct Abas { l: Arc<Mutex<Vec<Ligacao>>> }
+pub struct Abas { l: Arc<Mutex<Vec<Ligacao>>>,
+    /// O navegador e a versão das extensões que já foram mandadas recarregar.
+    renovadas: Arc<Mutex<Vec<(String, String)>>> }
 
 impl Abas {
     pub fn conectado(&self) -> bool { !self.l.lock().unwrap().is_empty() }
@@ -60,12 +65,43 @@ impl Abas {
         for (i, v) in versoes.iter().enumerate() { abas.recebe(i as u32, &c, &mut ID.to_string(), Msg::Lista("Google Chrome".into(), v.to_string(), vec![])); }
         abas
     }
+    /// Um navegador de mentira com estas abas.
+    #[cfg(test)]
+    pub fn com_abas(versao: &str, ids: &[i64]) -> Self {
+        let abas = Self::com(&[versao]);
+        abas.l.lock().unwrap()[0].abas = ids.iter().map(|&id| Aba { conexao: 0, id, titulo: format!("Aba {id}"), vol: Volume { pct: 100.0, mudo: false }, tocando: true }).collect();
+        abas
+    }
     /// Algum navegador sabe descansar abas sem perder nada?
     pub fn pode_descansar(&self) -> bool { self.l.lock().unwrap().iter().any(Ligacao::descansa) }
     /// O navegador ainda usa arquivos antigos da extensão? Quem recarrega é o usuário, para não cair no meio de uma chamada.
     /// A da loja se atualiza sozinha: pode estar à frente da que vem na ilha, e se estiver atrás não há o que a pessoa fazer.
     /// Sem ID (ponte de antes da 0.6.1) quem entrega é o número: só a da loja foi 1.5.1.
-    pub fn antiga(&self) -> bool { self.l.lock().unwrap().iter().any(|l| l.id != ID_LOJA && !(l.id.is_empty() && l.versao == "1.5.1") && mais_velha(&l.versao, versao_nova())) }
+    pub fn antiga(&self) -> bool { self.antiga_que(versao_nova()) }
+    /// Desde a 1.7 a própria ilha recarrega a extensão. Só pede à pessoa se já tentou e a extensão voltou igual.
+    fn antiga_que(&self, nova: &str) -> bool {
+        let ja = self.renovadas.lock().unwrap();
+        self.l.lock().unwrap().iter().any(|l| l.id != ID_LOJA && !(l.id.is_empty() && l.versao == "1.5.1") && mais_velha(&l.versao, nova)
+            && (!l.se_renova(nova) || !l.renova && ja.iter().any(|(n, v)| (n, v) == (&l.navegador, &l.versao))))
+    }
+    /// Recarrega as extensões instaladas à mão que ficaram para trás da que vem nesta ilha. Uma vez por navegador e versão, para
+    /// nunca virar laço.
+    pub fn renova(&self) { self.renova_para(versao_nova()) }
+    fn renova_para(&self, nova: &str) {
+        let (mut ja, mut agora, mut l) = (self.renovadas.lock().unwrap(), vec![], self.l.lock().unwrap());
+        let qual = |l: &Ligacao| (l.navegador.clone(), l.versao.clone());
+        // Duas ligações iguais são dois perfis: vão juntas, ou esperam juntas. Espera a resposta de um descanso, e ninguém
+        // estar mudo: ao sair, a extensão leva junto o mudo das abas, e uma delas tocaria do nada.
+        let ocupadas: Vec<_> = l.iter().filter(|l| l.se_renova(nova) && (l.descanso == Some(Descanso::Esperando) || l.abas.iter().any(|a| a.vol.mudo))).map(qual).collect();
+        for l in l.iter_mut().filter(|l| l.se_renova(nova)) {
+            let q = qual(l);
+            if ja.contains(&q) || ocupadas.contains(&q) { continue }
+            l.renova = l.cano.quadro("recarrega").is_ok();
+            // A que não ouviu ainda tem a vez dela, quando se ligar de novo.
+            if l.renova { agora.push(q) }
+        }
+        ja.append(&mut agora);
+    }
     pub fn tem(&self, marca: &str) -> bool { self.l.lock().unwrap().iter().any(|l| l.navegador == marca) }
     /// Abas por navegador, com o nome que a extensão informou. Quem tem a extensão da loja e a instalada à mão ao mesmo
     /// tempo manda cada aba duas vezes: vale a primeira. O número da aba não se repete entre perfis do mesmo navegador.
@@ -83,6 +119,17 @@ impl Abas {
         let Some(l) = l.iter_mut().find(|l| l.n == conexao) else { return };
         if let Some(a) = l.abas.iter_mut().find(|a| a.id == id) { a.vol = vol }
         let _ = l.cano.quadro(&if so_mudo { format!("m {id} {}", vol.mudo as u8) } else { format!("v {id} {:.0}", vol.pct) });
+    }
+
+    /// O navegador desta aba sabe mostrá-la?
+    pub fn leva(&self, conexao: u32) -> bool { self.l.lock().unwrap().iter().any(|l| l.n == conexao && l.leva()) }
+    /// Mostra a aba, com a janela dela na frente.
+    pub fn vai(&self, conexao: u32, id: i64) {
+        let l = self.l.lock().unwrap();
+        let Some(l) = l.iter().find(|l| l.n == conexao && l.leva()) else { return };
+        // O clique foi na ilha: sem a licença dela, o Windows só faria o navegador piscar na barra de tarefas.
+        if !cfg!(test) && crate::som::SO.is_none() { unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); } }
+        let _ = l.cano.quadro(&format!("a {id}"));
     }
 
     /// Pergunta a cada navegador quantas abas estão sem uso há mais de `min` minutos. Avisa com `Evento::Abas`.
@@ -110,7 +157,7 @@ impl Abas {
         match (l.iter_mut().find(|l| l.n == n), m) {
             (Some(l), Msg::Lista(_, versao, abas)) => (l.versao, l.abas) = (versao, abas),
             (None, Msg::Id(i)) => { *id = i; return false }
-            (None, Msg::Lista(navegador, versao, abas)) => l.push(Ligacao { n, cano: cano.clone(), id: id.clone(), navegador, versao, abas, paradas: None, descanso: None }),
+            (None, Msg::Lista(navegador, versao, abas)) => l.push(Ligacao { n, cano: cano.clone(), id: id.clone(), navegador, versao, abas, paradas: None, descanso: None, renova: false }),
             (Some(l), Msg::Paradas(q)) => l.paradas = Some(q),
             (Some(l), Msg::Descanso(q)) if l.descanso == Some(Descanso::Esperando) => l.descanso = Some(Descanso::Feito(q)),
             _ => return false,
@@ -472,6 +519,80 @@ mod testes {
         assert!(!antiga(&[(ID_LOJA, "1.5.1")]) && !antiga(&[("", "1.5.1")]) && !antiga(&[(ID_LOJA, "1.5.1"), (ID, versao_nova())]) && !antiga(&[]));
     }
     #[test]
+    fn so_leva_ate_a_aba_quem_sabe() {
+        let abas = Abas::default();
+        let c = ["l1", "l2"].map(par);
+        for (i, v) in ["1.6", "1.7"].iter().enumerate() { abas.recebe(i as u32, &c[i].0, &mut String::new(), Msg::Lista("Google Chrome".into(), v.to_string(), vec![])); }
+        assert_eq!([0, 1, 9].map(|n| abas.leva(n)), [false, true, false]);
+        for n in [0, 1, 9] { abas.vai(n, 12) }
+        c[0].0.quadro("nada antes").unwrap();
+        assert_eq!([&c[0].1, &c[1].1].map(|c| String::from_utf8(c.le().unwrap()).unwrap()), ["\"nada antes\"", "\"a 12\""]);
+    }
+    #[test]
+    fn a_ilha_recarrega_a_extensao_uma_vez() {
+        let abas = Abas::default();
+        let c = ["r0", "r1", "r2", "r3", "r4"].map(par);
+        let entra = |n: usize, id: &str, nav: &str, v: &str| { abas.recebe(n as u32, &c[n].0, &mut id.to_string(), Msg::Lista(nav.into(), v.into(), vec![])); };
+        // O que cada navegador ouviu desde a última vez.
+        let ouviu = || c.each_ref().map(|(ilha, nav)| { ilha.quadro("fim").unwrap(); std::iter::from_fn(|| Some(String::from_utf8(nav.le().unwrap()).unwrap()).filter(|t| t != "\"fim\"")).collect::<Vec<_>>().join(" ") });
+        let r = "\"recarrega\"";
+        for (n, (id, v)) in [(ID, "1.7"), (ID, "1.7"), (ID_LOJA, "1.7"), (ID, "1.6"), (ID, "1.8")].into_iter().enumerate() { entra(n, id, "Google Chrome", v); }
+        abas.renova_para("1.7");
+        assert_eq!(ouviu(), [""; 5], "nenhuma ficou para trás e sabe se recarregar");
+        abas.renova_para("1.8");
+        abas.renova_para("1.8");
+        assert_eq!(ouviu(), [r, r, "", "", ""], "os dois perfis, uma vez cada");
+        // A que voltou igual não é mandada de novo: aí a tela Som pede à pessoa.
+        abas.l.lock().unwrap().clear();
+        assert!(!abas.antiga_que("1.8"));
+        entra(0, ID, "Google Chrome", "1.7");
+        abas.renova_para("1.8");
+        assert_eq!((ouviu(), abas.antiga_que("1.8")), ([""; 5].map(String::from), true));
+        // Outro navegador e outra versão são outra história, e um descanso no meio espera a resposta.
+        abas.l.lock().unwrap().clear();
+        entra(1, ID, "Brave", "1.7");
+        assert!(!abas.antiga_que("1.8"), "a ilha ainda vai recarregar");
+        abas.descansa(30);
+        abas.renova_para("1.8");
+        assert_eq!(ouviu()[1], "\"descansa 30\"");
+        abas.recebe(1, &c[1].0, &mut String::new(), Msg::Descanso(0));
+        let muda = |mudo| abas.l.lock().unwrap()[0].abas = vec![Aba { conexao: 1, id: 7, titulo: String::new(), vol: Volume { pct: 100.0, mudo }, tocando: true }];
+        muda(true);
+        abas.renova_para("1.8");
+        assert_eq!(ouviu()[1], "", "uma aba muda voltaria a tocar");
+        muda(false);
+        abas.renova_para("1.8");
+        assert_eq!((ouviu()[1].as_str(), abas.antiga_que("1.8")), (r, false));
+    }
+    #[test]
+    fn os_perfis_do_navegador_recarregam_juntos() {
+        let abas = Abas::default();
+        let c = ["p0", "p1"].map(par);
+        let entra = |n: usize, mudo: u8| { abas.recebe(n as u32, &c[n].0, &mut ID.to_string(), separa(&format!("Google Chrome\t1.7\n{n}\t100\t{mudo}\t1\tA"), n as u32).unwrap()); };
+        let ouviu = || c.each_ref().map(|(ilha, nav)| { ilha.quadro("fim").unwrap(); nav.le().unwrap() == b"\"recarrega\"" && nav.le().is_ok() });
+        entra(0, 0);
+        entra(1, 1);
+        abas.renova_para("1.8");
+        assert_eq!((ouviu(), abas.antiga_que("1.8")), ([false; 2], false), "um perfil com uma aba muda segura os dois, sem pedir nada à pessoa");
+        entra(1, 0);
+        abas.renova_para("1.8");
+        assert_eq!((ouviu(), abas.antiga_que("1.8")), ([true; 2], false));
+    }
+    #[test]
+    fn a_ordem_que_nao_chegou_nao_conta() {
+        let abas = Abas::default();
+        let (a, b) = (par("q0"), par("q1"));
+        let entra = |n: u32, c: &Arc<Cano>| { abas.l.lock().unwrap().clear(); abas.recebe(n, c, &mut ID.to_string(), Msg::Lista("Google Chrome".into(), "1.7".into(), vec![])); };
+        drop(a.1);
+        entra(0, &a.0);
+        abas.renova_para("1.8");
+        entra(1, &b.0);
+        assert!(!abas.antiga_que("1.8"), "ninguém foi mandado recarregar ainda");
+        abas.renova_para("1.8");
+        b.0.quadro("fim").unwrap();
+        assert_eq!(b.1.le().unwrap(), b"\"recarrega\"");
+    }
+    #[test]
     fn a_mesma_aba_parada_conta_uma_vez() {
         let s = |l: &[(&str, &str, usize)]| soma_paradas(l.iter().copied());
         assert_eq!(s(&[]), None);
@@ -490,7 +611,7 @@ mod testes {
     }
     #[test]
     fn so_a_extensao_que_nao_perde_nada_descansa_abas() {
-        let l = |v: &str| Ligacao { n: 1, cano: Arc::new(Cano(INVALID_HANDLE_VALUE)), id: String::new(), navegador: String::new(), versao: v.into(), abas: vec![], paradas: None, descanso: None }.descansa();
+        let l = |v: &str| Ligacao { n: 1, cano: Arc::new(Cano(INVALID_HANDLE_VALUE)), id: String::new(), navegador: String::new(), versao: v.into(), abas: vec![], paradas: None, descanso: None, renova: false }.descansa();
         for v in ["1.6", "1.6.1", "1.10", "2", "2.0", versao_nova()] { assert!(l(v), "{v}") }
         for v in ["", "1", "1.4", "1.5", "1.5.1", "0.9", "lixo"] { assert!(!l(v), "{v}") }
     }

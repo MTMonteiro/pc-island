@@ -31,7 +31,7 @@ pub fn presa(pos: &Option<Pos>) -> Presa {
 #[derive(Clone)]
 pub struct Tela { pub nome: String, pub toda: RECT, pub util: RECT, pub esc: f32, pub principal: bool }
 
-fn tela(h: HMONITOR) -> Option<Tela> {
+pub fn tela(h: HMONITOR) -> Option<Tela> {
     let mut m = MONITORINFOEXW::default();
     m.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     unsafe {
@@ -98,6 +98,14 @@ impl Tela {
         let y = if p.cima { u.top + vao } else if p.baixo { u.bottom - vao - h } else { limita(if fy > 0.5 { topo + pil - h } else { topo }, u.top + m, u.bottom - m - h) };
         let x = if p.esq { u.left + vao } else if p.dir { u.right - vao - w } else { limita((cx - w as f32 / 2.0).round() as i32, u.left + m, u.right - m - w) };
         POINT { x, y }
+    }
+
+    /// O retângulo da pílula de `w` por `h` pontos na tela, com o vão até a borda, que também sente o mouse.
+    pub fn lugar(&self, pos: &Option<Pos>, (w, h): (f32, f32), vao: f32) -> RECT {
+        let px = |v: f32| (v * self.esc).round() as i32;
+        let (c, p, v) = (self.canto(pos, h, px(w), px(h), px(vao)), presa(pos), px(vao));
+        let se = |b: bool| if b { v } else { 0 };
+        RECT { left: c.x - se(p.esq), top: c.y - se(p.cima), right: c.x + px(w) + se(p.dir), bottom: c.y + px(h) + se(p.baixo) }
     }
 }
 
@@ -178,5 +186,17 @@ mod testes {
         assert!(p.esq && p.cima && (a.x, a.y) == (1920, 0));
         let (p, a, b) = c(3000, 700);
         assert!(p == Presa::default() && a.y > 600 && b.y >= 14 && b.y + 401 <= 1392 - 14);
+    }
+
+    #[test]
+    fn o_lugar_da_pilula_inclui_o_vao_ate_a_borda() {
+        let t = t(1.5);
+        let l = |x, y, vao| { let p = t.solta(POINT { x, y }, PIL, PE.1); let r = t.lugar(&p, pilula(&p), vao); (r.left, r.top, r.right, r.bottom) };
+        assert_eq!(l(3640, 0, 0.0), (3501, 0, 3780, 42));
+        assert_eq!((l(3640, 0, 6.0).1, l(3640, 0, 6.0).3), (0, 42 + 9), "em cima");
+        assert_eq!((l(3000, 1390, 6.0).1, l(3000, 1390, 6.0).3), (1392 - 42 - 9, 1392), "embaixo");
+        assert_eq!((l(1920, 700, 6.0).0, l(1920, 700, 6.0).2), (1920, 1920 + 69 + 9), "à esquerda");
+        let (solto, com) = (l(3000, 700, 0.0), l(3000, 700, 6.0));
+        assert_eq!(solto, com, "longe das bordas não há vão");
     }
 }

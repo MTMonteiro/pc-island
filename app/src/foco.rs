@@ -13,7 +13,7 @@ pub struct Pomodoro { pub fase: Fase, pub ciclo: u32, resta: Duration, desde: Op
 
 /// Na versão de teste um "minuto" dura um segundo.
 const MINUTO: u64 = if crate::som::SO.is_some() { 1 } else { 60 };
-fn min(m: u32) -> Duration { Duration::from_secs(m as u64 * MINUTO) }
+pub fn min(m: u32) -> Duration { Duration::from_secs(m as u64 * MINUTO) }
 
 impl Pomodoro {
     pub fn novo(foco: u32) -> Self { Pomodoro { fase: Fase::Foco, ciclo: 1, resta: min(foco), desde: None, ativo: false, andou: false } }
@@ -49,6 +49,21 @@ impl Pomodoro {
 
     /// Mudou a duração: vale na hora se a etapa ainda não começou.
     pub fn ajusta(&mut self, foco: u32, pausa: u32) { if !self.andou { self.resta = self.total(foco, pausa) } }
+
+    /// Para o disco, quando a ilha fecha: etapa, ciclo, segundos que faltam, se está correndo e se a etapa já começou. Nada
+    /// se ninguém o usou.
+    pub fn guarda(&self, agora: Instant) -> Option<String> {
+        self.ativo.then(|| format!("{}\t{}\t{}\t{}\t{}", if self.fase == Fase::Foco { "foco" } else { "pausa" }, self.ciclo, self.resta(agora).as_secs(), self.correndo() as u8, self.andou as u8))
+    }
+    /// De volta depois de `ha`. Com a ilha fechada o tempo da pessoa continuou correndo; pausado, não.
+    pub fn volta(s: &str, ha: Duration, agora: Instant) -> Option<Self> {
+        let mut c = s.split('\t');
+        let fase = match c.next()? { "foco" => Fase::Foco, "pausa" => Fase::Pausa, _ => return None };
+        let ciclo = c.next()?.parse().ok().filter(|c| (1..=CICLOS).contains(c))?;
+        let resta = Duration::from_secs(c.next()?.parse().ok().filter(|s| *s <= 6 * 3600)?);
+        let (correndo, andou) = (c.next()? == "1", c.next()? == "1");
+        Some(Pomodoro { fase, ciclo, resta: if correndo { resta.saturating_sub(ha) } else { resta }, desde: correndo.then_some(agora), ativo: true, andou })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -155,6 +170,23 @@ mod testes {
         p.zera(50);
         p.ajusta(30, 5);
         assert_eq!(p.resta(t), min(30));
+    }
+
+    #[test]
+    fn a_ilha_fecha_e_devolve_o_pomodoro() {
+        let t = Instant::now();
+        let volta = |p: &Pomodoro, ha: u32| Pomodoro::volta(&p.guarda(t + min(10)).unwrap(), min(ha), t).unwrap();
+        let mut p = Pomodoro::novo(25);
+        assert_eq!(p.guarda(t), None, "ninguém o usou");
+        p.alterna(t);
+        let q = volta(&p, 2);
+        assert_eq!((q.fase, q.ciclo, q.correndo(), q.andou(), q.resta(t + min(3))), (Fase::Foco, 1, true, true, min(10)));
+        // A etapa acabou com a ilha fechada: avisa ao abrir.
+        assert_eq!(volta(&p, 20).tique(25, 5, t), Some(Fim::Foco { pausa: 5 }));
+        p.alterna(t + min(10));
+        let q = volta(&p, 4);
+        assert_eq!((q.correndo(), q.ativo, q.resta(t + min(60))), (false, true, min(15)));
+        for r in ["", "foco", "foco\t9\t60\t1\t1", "foco\t1\tx\t1\t1", "foco\t1\t999999999\t1\t1", "zzz\t1\t60\t1\t1", "foco\t1\t60"] { assert!(Pomodoro::volta(r, S, t).is_none(), "{r}") }
     }
 
     #[test]

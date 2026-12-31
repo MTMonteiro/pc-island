@@ -92,6 +92,31 @@ fn le() -> Result<Vec<Lida>, WIN32_ERROR> {
     Ok(v)
 }
 
+/// A resposta de `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` (tipo 15, Windows 11 24H2), que o pacote `windows` ainda não traz.
+#[repr(C)]
+#[derive(Default)]
+struct Cor2 { cab: DISPLAYCONFIG_DEVICE_INFO_HEADER, valor: u32, codificacao: i32, bits: u32, modo: i32 }
+
+/// A tela está em HDR? Nele o brilho é outro, e o do monitor costuma ficar preso. Só no 24H2 dá para separar o HDR das
+/// cores ampliadas, que não atrapalham.
+unsafe fn em_hdr(placa: LUID, id: u32) -> bool {
+    if let Some(c) = detalhe::<Cor2>(DISPLAYCONFIG_DEVICE_INFO_TYPE(15), placa, id) { return c.modo == 2 }
+    detalhe::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, placa, id).is_some_and(|c| c.Anonymous.value & 2 != 0)
+}
+
+/// As telas acesas em que faz sentido mexer no brilho pelo cabo: de fora e sem HDR. A saída ("\\.\DISPLAY1") e o nome.
+pub fn com_brilho() -> Vec<(String, String)> {
+    let Ok((caminhos, _)) = consulta(QDC_ONLY_ACTIVE_PATHS) else { return Vec::new() };
+    caminhos.iter().filter_map(|c| unsafe {
+        let (s, t) = (&c.sourceInfo, &c.targetInfo);
+        let ligacao = ligacao(t.outputTechnology.0);
+        if ligacao == INTERNA || em_hdr(t.adapterId, t.id) { return None }
+        let saida = detalhe::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, s.adapterId, s.id)?;
+        let nome = detalhe::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, t.adapterId, t.id).map_or(String::new(), |n| texto(&n.monitorFriendlyDeviceName));
+        Some((texto(&saida.viewGdiDeviceName), nome_da_tela(&nome, ligacao)))
+    }).collect()
+}
+
 /// Saída de vídeo ("\\.\DISPLAY1") e o nome da placa dona dela.
 fn placas() -> Vec<(String, String)> {
     let mut v = Vec::new();

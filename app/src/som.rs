@@ -21,7 +21,9 @@ pub struct Ponta { pub lista: Vec<Dispositivo>, pub atual: Option<usize>, pub vo
 #[derive(Clone, PartialEq, Debug)]
 pub struct AppSom { pub nome: String, pub vol: Volume, pub tocando: bool }
 #[derive(Clone, PartialEq, Debug, Default)]
-pub struct Estado { pub saida: Ponta, pub entrada: Ponta, pub apps: Vec<AppSom> }
+pub struct Estado { pub saida: Ponta, pub entrada: Ponta, pub apps: Vec<AppSom>,
+    /// O microfone que está gravando, quando não é o que a tela mostra. Vazio se for o mesmo, ou se ninguém grava.
+    pub chamada: String }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Alvo { Saida, Entrada, App(String), Aba(u32, i64) }
@@ -54,6 +56,7 @@ fn laco(rx: Receiver<Pedido>, tx: Sender<Pedido>, s: Saida) {
         let Some(m) = &mesa else { mem.insiste(true); continue };
         if !matches!(p, Pedido::Abre) { unsafe { m.mic(&s, matches!(p, Pedido::AlternaMic), &mut mem) } continue }
         let (mut ultimo, mut ordem) = (None, Vec::new());
+        let mut gravando: Option<(Instant, Vec<Dispositivo>)> = None;
         loop {
             unsafe { Mesa::renova(&mut mesa, &tx) }
             let Some(m) = &mesa else { break };
@@ -61,6 +64,8 @@ fn laco(rx: Receiver<Pedido>, tx: Sender<Pedido>, s: Saida) {
             // Relê duas vezes por segundo: apps começam e param de tocar, e o volume muda por fora.
             let mut e = unsafe { m.le(&mut nomes) };
             ordena(&mut e.apps, &mut ordem);
+            if gravando.as_ref().is_none_or(|g| g.0.elapsed() >= QUEM_GRAVA) { gravando = Some((Instant::now(), unsafe { m.gravando(&e.entrada) })) }
+            e.chamada = outro_mic(gravando.as_ref().map_or(&[], |g| &g.1), &e.entrada);
             if ultimo.as_ref() != Some(&e) { s.manda(Evento::Som(e.clone())); ultimo = Some(e) }
             let meio = Duration::from_millis(500);
             let mut p = match rx.recv_timeout(mem.falta().map_or(meio, |d| d.min(meio))) { Ok(p) => p, Err(RecvTimeoutError::Timeout) => continue, Err(_) => return };
@@ -96,6 +101,16 @@ fn ordena(apps: &mut [AppSom], ordem: &mut Vec<String>) {
     apps.sort_by_key(|a| (a.nome == "Sons do sistema", !a.tocando, a.nome.to_lowercase()));
     for a in apps.iter() { if !ordem.contains(&a.nome) { ordem.push(a.nome.clone()) } }
     apps.sort_by_key(|a| ordem.iter().position(|o| *o == a.nome));
+}
+
+/// Olhar quem está gravando abre cada microfone: com a tela Som aberta, basta de vez em quando.
+const QUEM_GRAVA: Duration = Duration::from_secs(2);
+
+/// Se o microfone mostrado também está gravando, não dá para saber qual deles é o da chamada: melhor não dizer nada.
+fn outro_mic(gravando: &[Dispositivo], mostrado: &Ponta) -> String {
+    let id = mostrado.atual.and_then(|n| mostrado.lista.get(n)).map(|d| d.id.as_str());
+    if gravando.iter().any(|d| Some(d.id.as_str()) == id) { return String::new() }
+    gravando.iter().map(|d| d.nome.as_str()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" e ")
 }
 
 struct Mic { id: String, padrao: bool, gravando: bool, vol: IAudioEndpointVolume, ap: IMMDevice }
@@ -310,6 +325,13 @@ unsafe fn id_de(d: &IMMDevice) -> Result<String> {
     Ok(s)
 }
 
+/// Algum programa está com este aparelho em uso?
+unsafe fn grava(d: &IMMDevice) -> bool {
+    d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).and_then(|g| g.GetSessionEnumerator()).is_ok_and(|e| {
+        (0..e.GetCount().unwrap_or(0)).any(|i| e.GetSession(i).and_then(|c| c.GetState()).is_ok_and(|s| s == AudioSessionStateActive))
+    })
+}
+
 impl Mesa {
     unsafe fn nova() -> Result<Self> { Ok(Mesa { en: CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?, aviso: None }) }
 
@@ -373,7 +395,7 @@ impl Mesa {
                 None => apps.push(AppSom { nome, vol, tocando }),
             }
         }
-        Estado { saida: self.ponta(eRender), entrada: self.ponta(eCapture), apps }
+        Estado { saida: self.ponta(eRender), entrada: self.ponta(eCapture), apps, chamada: String::new() }
     }
 
     /// Lê ou inverte o mudo do microfone, e conta como ficou. Nas leituras, cuida também de quem chegou desde a última.
@@ -411,6 +433,12 @@ impl Mesa {
         mem.grava();
     }
 
+    /// Os microfones que algum programa está gravando agora. Nos testes, um que não é o mostrado.
+    unsafe fn gravando(&self, mostrado: &Ponta) -> Vec<Dispositivo> {
+        if SO.is_some() { return mostrado.lista.iter().enumerate().filter(|(i, _)| Some(*i) != mostrado.atual).take(1).map(|(_, d)| d.clone()).collect() }
+        self.dispositivos(eCapture).iter().filter(|d| grava(d)).filter_map(|d| Some(Dispositivo { id: id_de(d).ok()?, nome: nome_de(d) })).collect()
+    }
+
     /// Os ids de todos os microfones ligados, e os que deu para abrir.
     unsafe fn mics(&self) -> Result<(Vec<String>, Vec<Mic>)> {
         let padroes: Vec<String> = [eCommunications, eMultimedia].into_iter().filter_map(|r| self.en.GetDefaultAudioEndpoint(eCapture, r).and_then(|d| id_de(&d)).ok()).collect();
@@ -418,10 +446,7 @@ impl Mesa {
         let todos: Vec<(String, IMMDevice)> = (0..c.GetCount()?).filter_map(|i| { let d = c.Item(i).ok()?; Some((id_de(&d).ok()?, d)) }).collect();
         let ativos = todos.iter().map(|t| t.0.clone()).collect();
         Ok((ativos, todos.into_iter().filter_map(|(id, d)| {
-            let gravando = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).and_then(|g| g.GetSessionEnumerator()).is_ok_and(|e| {
-                (0..e.GetCount().unwrap_or(0)).any(|i| e.GetSession(i).and_then(|c| c.GetState()).is_ok_and(|s| s == AudioSessionStateActive))
-            });
-            Some(Mic { padrao: padroes.contains(&id), id, gravando, vol: d.Activate(CLSCTX_ALL, None).ok()?, ap: d })
+            Some(Mic { padrao: padroes.contains(&id), id, gravando: grava(&d), vol: d.Activate(CLSCTX_ALL, None).ok()?, ap: d })
         }).collect()))
     }
 
@@ -788,6 +813,35 @@ mod testes {
         assert_eq!(n(&["Microfone (Fone)"]), "Microfone (Fone)");
         assert_eq!(n(&["Microfone (WH-1000XM4 Hands-Free AG Audio)"]).chars().count(), 36);
         assert_eq!(n(&["a", "b"]), "2 aparelhos");
+    }
+
+    #[test]
+    fn a_chamada_por_outro_microfone() {
+        let d = |n: &str| Dispositivo { id: n.to_lowercase(), nome: n.into() };
+        let p = |atual| Ponta { lista: vec![d("Mesa"), d("Fone")], atual, vol: Volume::default() };
+        assert_eq!(outro_mic(&[], &p(Some(0))), "");
+        assert_eq!(outro_mic(&[d("Mesa")], &p(Some(0))), "", "é o mostrado");
+        assert_eq!(outro_mic(&[d("Fone")], &p(Some(0))), "Fone");
+        assert_eq!(outro_mic(&[d("Fone"), d("Linha")], &p(Some(0))), "Fone e Linha");
+        assert_eq!(outro_mic(&[d("Fone"), d("Mesa")], &p(Some(0))), "", "não dá para saber qual é o da chamada");
+        assert_eq!(outro_mic(&[d("Fone")], &p(None)), "Fone");
+    }
+
+    /// Quanto custa olhar quem está gravando. Só lê. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn quanto_custa_ver_quem_grava() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let m = Mesa::nova().unwrap();
+            for _ in 0..5 {
+                let t = Instant::now();
+                let e = m.le(&mut HashMap::new());
+                let (le, t) = (t.elapsed(), Instant::now());
+                let n = m.gravando(&e.entrada).len();
+                println!("ler a tela Som {le:?}, ver quem grava {:?}: {n} de {}", t.elapsed(), e.entrada.lista.len());
+            }
+        }
     }
 
     /// Só confere que o Windows aceita o pedido de avisos e o solta no fim. Não muda nada. Não roda sozinho.
