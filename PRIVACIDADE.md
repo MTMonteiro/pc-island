@@ -44,9 +44,11 @@ inclusive os requisitos de uso limitado.
   você mexe na barra. Nada disso é guardado.
 - **Programa em uso e música:** a ilha vê qual programa está na frente, para reconhecer um jogo, e o nome da música que está
   tocando. Com os avisos do Claude Code ligados, lê também o título da janela do app do Claude, para saber qual conversa
-  você está vendo. Com a opção de virar uma linha fina ligada, lê também o tipo e a posição da janela da frente, para saber
-  se a ilha está em cima dela. Quando o mouse passa na ilha fechada, ela vê se o Ctrl está apertado, sozinho ou com Alt,
-  Shift ou Windows, e nenhuma outra tecla. Nada disso é guardado, a não ser o título da conversa, como diz o item seguinte.
+  você está vendo. Com qualquer opção, lê o tipo e a posição da janela da frente, para saber se ela ocupa a tela toda e,
+  se você quiser, virar uma linha fina ao cobri-la. Quando o mouse passa na ilha fechada, ela vê se o Ctrl está apertado, sozinho ou com Alt,
+  Shift ou Windows, e nenhuma outra tecla. Com a ilha aberta, ela vê se o Shift está apertado. Enquanto ele
+  está, e por até meio segundo depois, olha se há alguma outra tecla ou botão do mouse, sem guardar qual, para não confundir o
+  atalho com quem escreve uma maiúscula. Nada disso é guardado, a não ser o título da conversa, como diz o item seguinte.
 - **Claude Code:** se você ligar os avisos, a ilha recebe das sessões o nome do projeto, o título e o começo da última
   resposta, e se ela roda no WSL. Do seu pedido, ela só confere como ele começa, para saber se foi você que escreveu. Para
   continuar de onde parou, ela guarda em `%LOCALAPPDATA%\PC Island\sessoes.txt` o número de cada sessão, onde está aberta, se

@@ -1,12 +1,12 @@
-//! A pílula que sai da frente: por um gesto, ou sozinha quando cobre uma janela. As decisões são contas, com testes; o que
-//! só o Windows sabe, a janela da frente e as teclas, chega por `frente` e por `gesto`.
+//! A pílula que sai da frente: por um gesto, ou virando um traço, quando cobre uma janela ou quando a pessoa pede. As decisões
+//! são contas, com testes; o que só o Windows sabe, a janela da frente e as teclas, chega por `frente`, `gesto` e `teclas`.
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RSHIFT, VK_RWIN, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// A janela da frente mudou: a ilha confere se a pílula está em cima dela.
@@ -47,8 +47,9 @@ impl Recua {
 
     /// Pede ao Windows que avise quando a janela da frente muda, para de ser arrastada ou é minimizada; ou deixa de pedir.
     pub fn vigia(&mut self, hwnd: HWND, liga: bool) {
-        if cfg!(test) || crate::som::SO.is_some() || liga != self.ganchos.is_empty() { return }
+        if cfg!(test) || crate::som::SO.is_some() { return }
         ILHA.store(hwnd.0 as isize, Relaxed);
+        if liga != self.ganchos.is_empty() { return }
         self.troca_ganchos(liga);
     }
     fn troca_ganchos(&mut self, liga: bool) {
@@ -79,6 +80,52 @@ const CTRL: usize = 8;
 pub fn gesto(teclas: usize) -> bool {
     let baixo = |v: VIRTUAL_KEY| !cfg!(test) && crate::som::SO.is_none() && unsafe { GetAsyncKeyState(v.0 as i32) < 0 };
     so_ctrl(if baixo(VK_CONTROL) { teclas | CTRL } else { teclas }, [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(baixo))
+}
+
+/// De quanto em quanto tempo olhar o Shift, só com a ilha aberta: um toque rápido dura uns 50 ms.
+pub const PULSO: u32 = 15;
+/// Até onde um toque é um toque, e quanto o segundo pode demorar.
+const TOQUE: Duration = Duration::from_millis(350);
+const ENTRE: Duration = Duration::from_millis(400);
+
+/// Shift duas vezes, e mais nada. Quem escreve uma maiúscula aperta outra tecla junto, e não conta.
+#[derive(Default)]
+pub struct DuasVezes {
+    olhou: bool,
+    /// Desde quando ele está apertado, e se isso ainda pode ser um toque.
+    baixo: Option<(Instant, bool)>,
+    /// Quando o primeiro toque terminou.
+    um: Option<Instant>,
+}
+impl DuasVezes {
+    /// `outra`: há outra tecla apertada agora, ou um botão do mouse. Devolve `true` quando o segundo toque termina.
+    pub fn olha(&mut self, shift: bool, outra: bool, agora: Instant) -> bool {
+        let passou = |t: Instant| agora.saturating_duration_since(t);
+        // Já apertado quando a ilha abriu, ele é de outra coisa.
+        let livre = std::mem::replace(&mut self.olhou, true) && !outra;
+        let Some((desde, vale)) = self.baixo else {
+            if outra || self.um.is_some_and(|t| passou(t) > ENTRE) { self.um = None }
+            if shift { self.baixo = Some((agora, livre)) }
+            return false;
+        };
+        let vale = vale && !outra && passou(desde) <= TOQUE;
+        if shift { self.baixo = Some((desde, vale)); return false }
+        self.baixo = None;
+        let segundo = self.um.take().is_some() && vale;
+        if vale && !segundo { self.um = Some(agora) }
+        segundo
+    }
+    /// Logo depois do primeiro toque, outra tecla ainda pode estragar o gesto.
+    pub fn no_meio(&self) -> bool { self.um.is_some() }
+}
+
+/// O Shift está apertado agora? E alguma outra tecla, ou um botão do mouse? As outras só são olhadas com o Shift apertado ou
+/// no meio do gesto. Nos testes não, porque o teclado é de quem está no PC.
+pub fn teclas(no_meio: bool) -> (bool, bool) {
+    if cfg!(test) || crate::som::SO.is_some() { return (false, false) }
+    let baixo = |v: VIRTUAL_KEY| unsafe { GetAsyncKeyState(v.0 as i32) < 0 };
+    let shift = baixo(VK_SHIFT);
+    (shift, (shift || no_meio) && (1..255).map(VIRTUAL_KEY).any(|v| ![VK_SHIFT, VK_LSHIFT, VK_RSHIFT].contains(&v) && baixo(v)))
 }
 
 /// O que está na frente: uma janela, a área de trabalho, ou algo que só passa por ali, como o menu Iniciar ou o Alt+Tab.
@@ -116,8 +163,8 @@ fn frente_de_verdade() -> Frente {
     f
 }
 /// Fechada ou minimizada a última janela, o Windows pode deixar a barra de tarefas na frente, ou nada: sem olhar o que foi
-/// feito da janela de antes, a pílula ficaria um traço sobre a mesa vazia.
-fn na_passagem(antes: Option<Frente>) -> Frente { match antes { None | Some(Frente::Janela(_)) => antes.unwrap_or(Frente::Passagem), Some(_) => Frente::Mesa } }
+/// feito da janela de antes, a pílula ficaria um traço sobre a mesa vazia. Sem janela de antes, a mesa já estava à vista.
+fn na_passagem(antes: Option<Frente>) -> Frente { match antes { Some(j @ Frente::Janela(_)) => j, _ => Frente::Mesa } }
 fn olha(h: HWND) -> Frente {
     unsafe {
         let (mut c, mut pid, mut r, mut noutra) = ([0u16; 64], 0, RECT::default(), 0u32);
@@ -158,6 +205,45 @@ mod testes {
         assert!(r.ativo() && r.passo(fora, t + ms(9900)) && !r.ativo());
     }
 
+    /// Aperta e solta como nas `partes`: o que está apertado (`S` é o Shift, `a` é outra tecla, `-` é nada) e por quantos ms.
+    /// Olha a cada 15 ms, como a ilha aberta, e devolve quantas vezes o gesto valeu.
+    fn aperta(partes: &[(&str, u64)]) -> usize {
+        let (mut d, ini, mut ms, mut n) = (DuasVezes::default(), Instant::now(), 0, 0);
+        let mut fim = 0;
+        for (t, dura) in partes {
+            fim += dura;
+            while ms < fim { n += d.olha(t.contains('S'), t.contains('a'), ini + Duration::from_millis(ms)) as usize; ms += PULSO as u64 }
+        }
+        n
+    }
+
+    #[test]
+    fn shift_duas_vezes_e_mais_nada() {
+        assert_eq!(aperta(&[("-", 60), ("S", 80), ("-", 90), ("S", 80), ("-", 60)]), 1);
+        assert_eq!(aperta(&[("-", 60), ("S", 30), ("-", 30), ("S", 30), ("-", 60)]), 1, "bem depressa");
+        assert_eq!(aperta(&[("-", 60), ("S", 330), ("-", 380), ("S", 330), ("-", 60)]), 1, "bem devagar");
+        assert_eq!(aperta(&[("-", 60), ("S", 80), ("-", 90), ("S", 80), ("-", 90), ("S", 80), ("-", 900)]), 1, "o terceiro começa outra conta");
+        assert_eq!(aperta(&[("-", 60), ("S", 80), ("-", 90), ("S", 80), ("-", 90), ("S", 80), ("-", 90), ("S", 80), ("-", 60)]), 2);
+        // Um toque só, dois espaçados, ou apertado demais.
+        for p in [&[("-", 60), ("S", 80), ("-", 900)][..], &[("-", 60), ("S", 80), ("-", 480), ("S", 80), ("-", 60)], &[("-", 60), ("S", 700), ("-", 90), ("S", 80), ("-", 60)], &[("-", 60), ("S", 80), ("-", 90), ("S", 700), ("-", 60)]] { assert_eq!(aperta(p), 0, "{p:?}") }
+    }
+
+    #[test]
+    fn quem_escreve_maiusculas_nao_troca_nada() {
+        // "AB", com o Shift solto entre as duas; "Ab" e mais um Shift; Ctrl+Shift duas vezes; Shift com clique.
+        for p in [&[("-", 60), ("S", 30), ("Sa", 60), ("S", 30), ("-", 60), ("S", 30), ("Sa", 60), ("a", 30), ("-", 60)][..], &[("-", 60), ("S", 80), ("-", 60), ("a", 60), ("-", 60), ("S", 80), ("-", 60)],
+            &[("-", 60), ("a", 30), ("Sa", 80), ("a", 90), ("Sa", 80), ("a", 30), ("-", 60)], &[("-", 60), ("S", 80), ("-", 90), ("S", 30), ("Sa", 45), ("S", 30), ("-", 60)]] { assert_eq!(aperta(p), 0, "{p:?}") }
+        // Depois de escrever, o gesto continua valendo.
+        assert_eq!(aperta(&[("-", 60), ("S", 30), ("Sa", 60), ("-", 60), ("S", 80), ("-", 90), ("S", 80), ("-", 60)]), 1);
+    }
+
+    #[test]
+    fn o_shift_que_ja_estava_apertado_ao_abrir_nao_conta() {
+        assert_eq!(aperta(&[("S", 80), ("-", 90), ("S", 80), ("-", 60)]), 0);
+        assert_eq!(aperta(&[("S", 80), ("-", 90), ("S", 80), ("-", 90), ("S", 80), ("-", 60)]), 1);
+        assert!(!DuasVezes::default().no_meio() && teclas(true) == (false, false), "nos testes, o teclado de verdade fica de fora");
+    }
+
     #[test]
     fn so_a_janela_embaixo_da_pilula_conta() {
         let j = |r| cobre(Frente::Janela(r), &PILULA, false);
@@ -181,7 +267,7 @@ mod testes {
     fn a_janela_que_fechou_nao_deixa_o_traco_para_tras() {
         // Com a barra de tarefas na frente, vale o que foi feito da última janela: nenhuma, no lugar dela, minimizada, fechada.
         let r = ret(0, 0, 3440, 1392);
-        assert_eq!([None, Some(Frente::Janela(r)), Some(Frente::Mesa), Some(Frente::Passagem)].map(na_passagem), [Frente::Passagem, Frente::Janela(r), Frente::Mesa, Frente::Mesa]);
+        assert_eq!([None, Some(Frente::Janela(r)), Some(Frente::Mesa), Some(Frente::Passagem)].map(na_passagem), [Frente::Mesa, Frente::Janela(r), Frente::Mesa, Frente::Mesa]);
         assert_eq!(na_passagem(Some(olha(HWND(1 as *mut _)))), Frente::Mesa, "uma janela que não existe mais");
     }
 

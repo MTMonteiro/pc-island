@@ -20,8 +20,14 @@ pub struct Config { pub repouso: Vec<String>, pub aberta: Vec<String>, pub tr: u
     pub placas: Vec<String>,
     /// A pílula vira uma linha fina quando cobre uma janela.
     pub encolhe: bool,
+    /// O que a pessoa escolheu por cima disso: sempre a linha fina, ou sempre a pílula.
+    pub traco: Option<bool>,
     /// O aviso de disco quase cheio já saiu, e o espaço ainda não voltou.
     pub disco_avisado: bool }
+
+/// Quando a ilha fechada é só um traço, a linha fina.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Traco { Nunca, AoCobrir, Sempre }
 
 pub const TAMANHOS: [u32; 5] = [90, 100, 110, 125, 150];
 
@@ -115,8 +121,10 @@ impl Config {
     pub fn padrao(itens: &[crate::Item]) -> Self {
         let gpu = itens.iter().rfind(|i| i.chave.starts_with("gpu"));
         let repouso = ["cpu", "mem"].iter().map(|s| s.to_string()).chain(gpu.map(|g| g.chave.clone())).chain(["midia", "uso"].map(String::from)).collect();
-        Config { repouso, aberta: itens.iter().map(|i| i.chave.clone()).collect(), tr: 0, ta: 0, limite: 90, pos: None, esconde: true, foco: 25, pausa: 5, som_aviso: false, lembretes: Lembrete::prontos(), tema: 0, destaque: 0, tamanho: 100, cantos: 50, notch: true, agua: true, abrir: Some(Atalho::padrao(ABRIR)), mic: Some(Atalho::padrao(MIC)), libera: Some(Atalho::padrao(LIBERA)), abas_min: 60, abas_auto: false, jogo: false, claude: String::new(), versoes: true, servicos: false, limites: false, limite_avisa: false, acordado: false, picos: true, avisada: String::new(), contas: Vec::new(), placas: itens.iter().filter(|i| i.chave.starts_with("gpu:")).map(|i| i.chave.clone()).collect(), encolhe: false, disco_avisado: false }
+        Config { repouso, aberta: itens.iter().map(|i| i.chave.clone()).collect(), tr: 0, ta: 0, limite: 90, pos: None, esconde: true, foco: 25, pausa: 5, som_aviso: false, lembretes: Lembrete::prontos(), tema: 0, destaque: 0, tamanho: 100, cantos: 50, notch: true, agua: true, abrir: Some(Atalho::padrao(ABRIR)), mic: Some(Atalho::padrao(MIC)), libera: Some(Atalho::padrao(LIBERA)), abas_min: 60, abas_auto: false, jogo: false, claude: String::new(), versoes: true, servicos: false, limites: false, limite_avisa: false, acordado: false, picos: true, avisada: String::new(), contas: Vec::new(), placas: itens.iter().filter(|i| i.chave.starts_with("gpu:")).map(|i| i.chave.clone()).collect(), encolhe: false, traco: None, disco_avisado: false }
     }
+
+    pub fn quando_traco(&self) -> Traco { match self.traco { Some(true) => Traco::Sempre, None if self.encolhe => Traco::AoCobrir, _ => Traco::Nunca } }
 
     pub fn le(itens: &[crate::Item]) -> Self {
         match arquivo().and_then(|a| le_insistindo(&a)) { Some(t) => Self::do_texto(&t, itens), None => Self::padrao(itens) }
@@ -156,6 +164,7 @@ impl Config {
                 "servicos_abertos" => c.servicos = v.trim() == "1",
                 "versao_avisada" => c.avisada = v.trim().into(),
                 "encolhe_sobre_janela" => c.encolhe = v.trim() == "1",
+                "linha_fina" => c.traco = match v.trim() { "sempre" => Some(true), "nunca" => Some(false), _ => None },
                 "disco_avisado" => c.disco_avisado = v.trim() == "1",
                 "abas_descansam_sozinhas" => c.abas_auto = v.trim() == "1",
                 "abas_paradas_min" => c.abas_min = v.trim().parse::<u32>().unwrap_or(60).clamp(5, 1440),
@@ -211,7 +220,7 @@ impl Config {
         let pos = format!("{pos}contas={}\n", self.contas.join(","));
         let foco = format!("foco={};{}\naviso_com_som={}\n{}", self.foco, self.pausa, self.som_aviso as u8, self.lembretes.iter().map(|l| format!("lembrete={}\n", l.linha())).collect::<String>());
         let nome = |a: Option<Atalho>| a.map_or("nenhum".into(), |a| a.nome());
-        let atalhos = format!("versao=2\natalho_abrir={}\natalho_microfone={}\natalho_liberar={}\nabas_paradas_min={}\nabas_descansam_sozinhas={}\nmodo_jogo={}\navisos_claude={}\nprocurar_versoes={}\nservicos_abertos={}\nlimites_claude={}\navisa_limite_claude={}\nacordado_com_claude={}\nlembrar_picos={}\nencolhe_sobre_janela={}\ndisco_avisado={}\nversao_avisada={}\n", nome(self.abrir), nome(self.mic), nome(self.libera), self.abas_min, self.abas_auto as u8, self.jogo as u8, self.claude, self.versoes as u8, self.servicos as u8, self.limites as u8, self.limite_avisa as u8, self.acordado as u8, self.picos as u8, self.encolhe as u8, self.disco_avisado as u8, self.avisada);
+        let atalhos = format!("versao=2\natalho_abrir={}\natalho_microfone={}\natalho_liberar={}\nabas_paradas_min={}\nabas_descansam_sozinhas={}\nmodo_jogo={}\navisos_claude={}\nprocurar_versoes={}\nservicos_abertos={}\nlimites_claude={}\navisa_limite_claude={}\nacordado_com_claude={}\nlembrar_picos={}\nencolhe_sobre_janela={}\nlinha_fina={}\ndisco_avisado={}\nversao_avisada={}\n", nome(self.abrir), nome(self.mic), nome(self.libera), self.abas_min, self.abas_auto as u8, self.jogo as u8, self.claude, self.versoes as u8, self.servicos as u8, self.limites as u8, self.limite_avisa as u8, self.acordado as u8, self.picos as u8, self.encolhe as u8, self.traco.map_or("", |s| if s { "sempre" } else { "nunca" }), self.disco_avisado as u8, self.avisada);
         let visual = format!("tema={}\ndestaque={}\ntamanho={}\ncantos={}\nformato={}\nagua_na_pilula={}\n", TEMAS[self.tema].chave, DESTAQUES[self.destaque].0, self.tamanho, self.cantos, if self.notch { "preso" } else { "flutuante" }, self.agua as u8);
         format!("repouso={}\naberta={}\nplacas={}\ntransparencia_repouso={}\ntransparencia_aberta={}\nlimite_alerta={}\nesconder_na_captura={}\n{atalhos}{visual}{foco}{pos}", self.repouso.join(","), self.aberta.join(","), self.placas.join(","), self.tr, self.ta, self.limite, self.esconde as u8)
     }
@@ -252,7 +261,11 @@ mod testes {
         let mut c = Config::padrao(&itens(&AS_DUAS));
         (c.tr, c.limite, c.foco, c.jogo, c.tamanho, c.encolhe, c.disco_avisado) = (15, 80, 50, true, 125, true, true);
         c.pos = Some(Pos { monitor: "M".into(), fx: 0.25, fy: 1.0 });
-        assert!(Config::do_texto(&c.texto(), &itens(&AS_DUAS)) == c);
+        for (traco, quando) in [(None, Traco::AoCobrir), (Some(true), Traco::Sempre), (Some(false), Traco::Nunca)] {
+            c.traco = traco;
+            assert!(Config::do_texto(&c.texto(), &itens(&AS_DUAS)) == c && c.quando_traco() == quando);
+        }
+        assert_eq!(Config::do_texto("versao=2\nencolhe_sobre_janela=1\n", &itens(&AS_DUAS)).quando_traco(), Traco::AoCobrir, "como a 0.7.0 gravava");
     }
 
     #[test]

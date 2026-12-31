@@ -48,7 +48,7 @@ dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
 | `src/foco.rs` | Pomodoro e lembretes: só as contas de tempo |
 | `src/avisos.rs` | Quanto um aviso fica na tela, e a espera quando não há ninguém no PC |
 | `src/posicao.rs` | Lugar da ilha, arrasto e encaixe nas bordas (com testes: `cargo test`) |
-| `src/recua.rs` | A pílula que sai da frente: o gesto com Ctrl e a linha fina quando ela cobre uma janela |
+| `src/recua.rs` | A pílula que sai da frente: o gesto com Ctrl, a linha fina e o Shift duas vezes que a liga e desliga |
 | `src/inicio.rs` | Iniciar com o Windows (chave Run do usuário) |
 | `build.rs` | Põe no executável o ícone, o nome e a versão. `src/ilha.ico` vem de `loja/icone.svg`, sem a margem |
 | `testes/` | Roteiro de cliques, teste do mouse e medição |
@@ -60,7 +60,8 @@ dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
 
 `modo_jogo=1` libera memória quando um jogo abre e segura os avisos enquanto ele está na frente.
 `procurar_versoes=0` desliga a consulta diária ao GitHub.
-`encolhe_sobre_janela=1` deixa só uma linha fina quando a ilha cobre a janela da frente.
+`encolhe_sobre_janela=1` deixa só uma linha fina quando a ilha cobre a janela da frente. `linha_fina=sempre` e
+`linha_fina=nunca`, o que o Shift grava, valem por cima disso.
 
 Nos testes, compile com `PC_ISLAND_WSL_TESTE=<programa>` para trocar o `wsl.exe` por um programa inofensivo.
 `--fixa` impede a ilha de fechar quando o mouse sai.

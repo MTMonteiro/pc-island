@@ -29,7 +29,7 @@ mod som;
 mod tema;
 mod trabalho;
 
-use config::Config;
+use config::{Config, Traco};
 use desenho::{Acao, Campo, Desenho, Qual, FOLGA, LARG};
 use leitura::{Gpu, Totais};
 use std::cell::RefCell;
@@ -69,6 +69,7 @@ const T_AVISO: usize = 5;
 const T_FORA: usize = 6;
 const T_ABA: usize = 7;
 const T_RECUA: usize = 8;
+const T_SHIFT: usize = 9;
 const T_PLACAS: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -214,7 +215,7 @@ pub struct App {
     tela_ate: Option<acordado::Prazo>,
     disco: disco::Disco,
     brilho: brilho::Brilho,
-    recua: recua::Recua,
+    recua: recua::Recua, shift: recua::DuasVezes,
     guarda: guarda::Guarda,
 }
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -271,7 +272,7 @@ impl App {
             tela_ate: None,
             disco: Default::default(),
             brilho: Default::default(),
-            recua: Default::default(),
+            recua: Default::default(), shift: Default::default(),
             guarda: Default::default(),
         })
     }
@@ -543,6 +544,8 @@ impl App {
                 (self.alerta_em, self.espera) = (GetTickCount(), Default::default());
                 if let Some(ms) = self.alerta.tipo.dura() { SetTimer(Some(hwnd), T_ALERTA, ms, None); }
             }
+            if abre && !abria { self.shift = Default::default(); SetTimer(Some(hwnd), T_SHIFT, recua::PULSO, None); }
+            if !abre { let _ = KillTimer(Some(hwnd), T_SHIFT); }
         }
         if abre && !abria {
             // Alguém pode ter mexido no mudo pelo Windows ou pelo próprio microfone.
@@ -592,9 +595,31 @@ impl App {
         self.redesenha(hwnd);
         self.recolhe(hwnd);
     }
-    /// Confere se a pílula está em cima da janela da frente. Com a ilha na mão, quem solta pede para olhar de novo.
+    /// A janela da frente só interessa a quem quer o traço em cima de uma. Trocado pelo Shift, ela continua sendo
+    /// acompanhada: é o que diz se a próxima troca devolve o comando à opção.
+    fn na_frente(&self) -> recua::Frente { if self.cfg.encolhe { recua::frente() } else { recua::Frente::Passagem } }
+    /// Confere se a ilha fechada deve ser um traço.
+    fn confere_traco(&mut self, hwnd: HWND) { self.olha_embaixo(hwnd, self.na_frente()) }
+    /// Com a ilha na mão ela aparece inteira; quem solta pede para olhar de novo.
     fn olha_embaixo(&mut self, hwnd: HWND, f: recua::Frente) {
-        if !self.arrasta { self.vira_traco(hwnd, self.cfg.encolhe && recua::cobre(f, &self.lugar(), self.recua.cobre)) }
+        let sim = match self.cfg.quando_traco() { Traco::Nunca => false, Traco::Sempre => true, Traco::AoCobrir => recua::cobre(f, &self.lugar(), self.recua.cobre) };
+        if !self.arrasta { self.vira_traco(hwnd, sim) }
+    }
+    /// Com a ilha aberta, Shift duas vezes. Quem escreve nela, grava um atalho ou segura uma barra usa o teclado e o mouse para
+    /// outra coisa.
+    fn tique_shift(&mut self, hwnd: HWND, shift: bool, outra: bool, agora: Instant) {
+        let outra = outra || self.digitando || self.grava.is_some() || self.pressionou.is_some();
+        if self.vista.grande() && self.shift.olha(shift, outra, agora) { self.troca_traco(hwnd, self.na_frente()) }
+    }
+    /// A ilha fechada passa de pílula a traço, ou o contrário, e fecha na hora para a pessoa ver. Vale até a próxima troca,
+    /// mesmo em cima de uma janela; se a opção de virar traço ao cobrir uma daria no mesmo, é ela que volta a mandar.
+    fn troca_traco(&mut self, hwnd: HWND, f: recua::Frente) {
+        let quer = !self.recua.cobre;
+        let sozinha = self.cfg.encolhe && recua::cobre(f, &self.lugar(), !quer);
+        self.cfg.traco = (sozinha != quer).then_some(quer);
+        self.recua.cobre = quer;
+        self.cfg.salva();
+        self.vai(hwnd, Vista::Repouso);
     }
     fn vira_traco(&mut self, hwnd: HWND, sim: bool) {
         if sim == self.recua.cobre { return }
@@ -681,7 +706,7 @@ impl App {
                 if self.libera.is_some() || self.vez % 5 == 0 { self.tot.le(); self.olha_os_picos(); self.abas_sozinhas(); self.fim_libera(hwnd) }
                 return;
             }
-            if self.cfg.encolhe { self.olha_embaixo(hwnd, recua::frente()) }
+            self.confere_traco(hwnd);
             // Avisos que venceram com a ilha aberta, durante um jogo ou com o PC bloqueado esperam até aqui.
             if !self.fila.is_empty() && !self.jogando() && !self.arrasta && !jogo::ninguem() { self.alerta = self.fila.remove(0); return self.vai(hwnd, Vista::Alerta) }
         }
@@ -1146,10 +1171,10 @@ impl App {
                 self.tela_ate = (h > 0).then(|| acordado::Prazo::novo(h as u32, Instant::now(), t.wHour as u32 * 60 + t.wMinute as u32));
                 self.segura_acordado(hwnd);
             }
-            Acao::Encolhe => {
-                self.cfg.encolhe = !self.cfg.encolhe;
+            Acao::Traco(t) => {
+                (self.cfg.encolhe, self.cfg.traco) = (t == Traco::AoCobrir, (t == Traco::Sempre).then_some(true));
                 self.recua.vigia(hwnd, self.cfg.encolhe);
-                self.olha_embaixo(hwnd, recua::frente());
+                self.confere_traco(hwnd);
                 self.cfg.salva();
             }
             Acao::Brilho(_) => {}
@@ -1558,7 +1583,7 @@ impl App {
     fn solta(&mut self) {
         self.pressionou = None;
         self.apertou = None;
-        if std::mem::take(&mut self.arrasta) { self.cfg.salva(); if self.cfg.encolhe { recua::confere() } }
+        if std::mem::take(&mut self.arrasta) { self.cfg.salva(); recua::confere() }
     }
 
     /// Passar o mouse abre a ilha? Um aviso não some por isso; o do processador leva a quem está pesando, e o que mostra
@@ -1623,6 +1648,7 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             T_ABRE => { let _ = KillTimer(Some(hwnd), T_ABRE); if a.mouse.is_some() && a.pressionou.is_none() && a.abre_com_o_mouse() { a.vai(hwnd, if a.vista == Vista::Alerta { Vista::Aberta } else { a.ultima_vista }) } }
             T_FECHA => { let _ = KillTimer(Some(hwnd), T_FECHA); if a.mouse.is_none() && TELAS.iter().any(|t| t.0 == a.vista) && !a.fixa && !a.digitando { a.vai(hwnd, Vista::Repouso) } }
             T_ALERTA => a.fim_do_aviso(hwnd),
+            T_SHIFT => { let (shift, outra) = recua::teclas(a.shift.no_meio()); a.tique_shift(hwnd, shift, outra, Instant::now()) }
             T_RECUA => { let mut p = POINT { x: i32::MIN, y: i32::MIN }; let _ = GetCursorPos(&mut p); a.tique_recua(hwnd, p, Instant::now()) }
             T_ABA => { let _ = KillTimer(Some(hwnd), T_ABA); if let (Some(v), true, true, false) = (a.aba_sob, a.mouse.is_some(), a.pressionou.is_none(), a.digitando) { a.vai(hwnd, v) } }
             // Com a leitura anterior ainda presa no driver, o próprio relógio tenta de novo daqui a pouco.
@@ -1653,7 +1679,7 @@ unsafe extern "system" fn janela(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             a.move_mouse(hwnd, lp);
             a.arrasta(hwnd, p)
         }); }
-        recua::WM_EMBAIXO => { com(|a| a.olha_embaixo(hwnd, recua::frente())); }
+        recua::WM_EMBAIXO => { com(|a| a.confere_traco(hwnd)); }
         WM_MOUSELEAVE => { com(|a| {
             if a.fixa { return }
             let _ = KillTimer(Some(hwnd), T_ABA);
@@ -1794,6 +1820,7 @@ fn main() -> Result<()> {
         a.esconde_da_captura(hwnd);
         a.liga_atalhos(hwnd);
         a.recua.vigia(hwnd, a.cfg.encolhe);
+        a.confere_traco(hwnd);
         a.pinta(hwnd)?;
         APP.set(Some(a));
         mostra_janela(hwnd, true);
@@ -2514,6 +2541,99 @@ mod testes {
         a.cfg.encolhe = false;
         a.olha_embaixo(H, recua::Frente::Passagem);
         assert_eq!(a.tam(a.vista).1, inteira.1, "desligar devolve na hora");
+    }
+
+    /// Aperta o Shift duas vezes, com a ilha aberta, e devolve o tamanho dela depois de fechar.
+    fn shift_duas(a: &mut App, f: recua::Frente) -> (f32, f32) {
+        a.vai(H, Vista::Aberta);
+        a.olha_embaixo(H, f);
+        a.troca_traco(H, f);
+        assert_eq!(a.vista, Vista::Repouso, "fecha já trocada");
+        // O relógio da ilha não desfaz a escolha.
+        a.olha_embaixo(H, f);
+        a.tam(a.vista)
+    }
+
+    #[test]
+    fn shift_duas_vezes_troca_a_pilula_pelo_traco() {
+        let (mesa, linha) = (recua::Frente::Mesa, (64.0, 5.0));
+        let mut a = ilha();
+        let inteira = a.tam(Vista::Repouso);
+        // Sem a opção de encolher: vira traço em qualquer lugar, até na área de trabalho, e volta.
+        assert_eq!([shift_duas(&mut a, mesa), { a.olha_embaixo(H, TELA); a.tam(a.vista) }], [linha; 2]);
+        assert_eq!((a.cfg.quando_traco(), shift_duas(&mut a, TELA)), (Traco::Sempre, inteira));
+        assert_eq!((a.cfg.traco, a.cfg.quando_traco()), (None, Traco::Nunca));
+        // Com ela, em cima de uma janela a ilha já é um traço: a troca a deixa inteira ali.
+        a.cfg.encolhe = true;
+        assert_eq!((shift_duas(&mut a, TELA), a.cfg.quando_traco()), (inteira, Traco::Nunca));
+        a.olha_embaixo(H, mesa);
+        a.olha_embaixo(H, TELA);
+        assert_eq!(a.tam(a.vista), inteira, "outra janela não desfaz");
+        // A segunda troca devolve o comando à opção.
+        assert_eq!((shift_duas(&mut a, TELA), a.cfg.quando_traco()), (linha, Traco::AoCobrir));
+        a.olha_embaixo(H, mesa);
+        assert_eq!(a.tam(a.vista), inteira);
+        // Na área de trabalho ela está inteira, e a troca a faz traço também ali.
+        assert_eq!((shift_duas(&mut a, mesa), a.cfg.quando_traco()), (linha, Traco::Sempre));
+        assert_eq!((shift_duas(&mut a, mesa), a.cfg.quando_traco()), (inteira, Traco::AoCobrir));
+    }
+
+    #[test]
+    fn o_shift_so_vale_com_a_ilha_aberta_e_sem_escrever() {
+        // Dois toques de 80 ms, um depois do outro.
+        let toca = |a: &mut App| { let t = Instant::now(); for (ms, s) in [(0, false), (20, true), (100, false), (200, true), (280, false)] { a.tique_shift(H, s, false, t + Duration::from_millis(ms)) } a.recua.cobre };
+        let aberta = |v| { let mut a = ilha(); a.vai(H, v); a };
+        for v in [Vista::Aberta, Vista::Som, Vista::Claude, Vista::Editor, Vista::Tema] { assert!(toca(&mut aberta(v)), "{v:?}") }
+        assert!(!toca(&mut ilha()), "fechada");
+        assert!(!toca(&mut na_ilha(aviso("Remédio", TipoAlerta::Lembrete(0)))), "num aviso");
+        let mut a = aberta(Vista::Servicos);
+        a.digitando = true;
+        assert!(!toca(&mut a) && a.vista == Vista::Servicos, "escrevendo na busca");
+        let mut a = aberta(Vista::Editor);
+        a.grava = Some(atalhos::MIC);
+        assert!(!toca(&mut a) && a.vista == Vista::Editor, "gravando um atalho");
+        let mut a = aberta(Vista::Som);
+        a.pressionou = Some(POINT::default());
+        assert!(!toca(&mut a), "com a barra na mão");
+        // Fechada pela troca, um relógio atrasado não faz mais nada.
+        let mut a = aberta(Vista::Aberta);
+        assert!(toca(&mut a) && toca(&mut a) && a.vista == Vista::Repouso);
+        // Aberta de novo, o gesto começa do zero.
+        a.vai(H, Vista::Aberta);
+        assert!(!toca(&mut a) && a.vista == Vista::Repouso);
+    }
+
+    #[test]
+    fn a_escolha_do_traco_em_geral() {
+        let mut a = ilha();
+        let inteira = a.tam(Vista::Repouso);
+        a.vai(H, Vista::Editor);
+        for (t, encolhe, traco) in [(Traco::AoCobrir, true, None), (Traco::Sempre, false, Some(true)), (Traco::Nunca, false, None), (Traco::Sempre, false, Some(true)), (Traco::AoCobrir, true, None)] {
+            a.clica(H, Acao::Traco(t));
+            assert_eq!((a.cfg.encolhe, a.cfg.traco, a.cfg.quando_traco(), a.vista), (encolhe, traco, t, Vista::Editor));
+        }
+        // "Sempre" sobrevive ao Shift, em cima de uma janela e na área de trabalho.
+        for f in [TELA, recua::Frente::Mesa] {
+            a.vai(H, Vista::Editor);
+            a.clica(H, Acao::Traco(Traco::AoCobrir));
+            a.clica(H, Acao::Traco(Traco::Sempre));
+            assert_eq!((shift_duas(&mut a, f), a.cfg.quando_traco()), (inteira, Traco::Nunca));
+            for g in [TELA, recua::Frente::Mesa] { a.olha_embaixo(H, g); assert_eq!(a.tam(a.vista), inteira) }
+            assert_eq!((shift_duas(&mut a, f), a.cfg.quando_traco()), ((64.0, 5.0), Traco::Sempre));
+            for g in [TELA, recua::Frente::Mesa] { a.olha_embaixo(H, g); assert_eq!(a.tam(a.vista), (64.0, 5.0)) }
+        }
+        // Na mão ela aparece inteira; solta, volta a ser traço no primeiro olhar.
+        a.vai(H, Vista::Repouso);
+        let l = a.lugar();
+        a.pressionou = Some(POINT { x: l.left + 5, y: l.top + 2 });
+        a.arrasta(H, POINT { x: l.left + 5, y: l.top + 500 });
+        a.confere_traco(H);
+        assert_eq!((a.arrasta, a.tam(a.vista)), (true, inteira));
+        a.solta();
+        a.confere_traco(H);
+        assert_eq!(a.tam(a.vista), (64.0, 5.0));
+        a.clica(H, Acao::Traco(Traco::Nunca));
+        assert_eq!(a.tam(a.vista).1, inteira.1);
     }
 
     /// Quantos pontos claros há no quadro desenhado.

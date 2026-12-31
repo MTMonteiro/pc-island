@@ -1,7 +1,7 @@
 //! Desenho da ilha, por software: ela é pequena e assim não carrega driver de GPU.
 //! Cada quadro também devolve as zonas clicáveis, então o clique segue exatamente o que está na tela.
 use crate::atalhos::{ABRIR, LIBERA, MIC};
-use crate::config::{LEMBRETES_MAX, TAMANHOS};
+use crate::config::{Traco, LEMBRETES_MAX, TAMANHOS};
 use crate::foco::{Fase, Quando, CICLOS};
 use crate::posicao::{lado, presa, Lado, Presa};
 use crate::tema::*;
@@ -51,8 +51,8 @@ pub enum Acao { Rec(usize), Encerrar(usize), Confirma, Cancela, WslPara, WslConf
     DiscoVe,
     /// Manter a tela ligada por tantas horas; zero desliga.
     TelaLigada(u8),
-    /// A pílula vira uma linha fina quando cobre uma janela.
-    Encolhe,
+    /// Quando a ilha fechada é só uma linha fina.
+    Traco(Traco),
     /// O controle do brilho deste monitor.
     Brilho(usize),
     /// Não faz nada, mas também não deixa arrastar a ilha por ali.
@@ -1330,8 +1330,15 @@ impl App {
 
     fn d_editor(&self, q: &mut Quadro) {
         let mut y = self.opcoes(q, 0.0, &[("Iniciar com o Windows", self.inicio, Acao::Inicio), ("Esconder ao compartilhar a tela", self.cfg.esconde, Acao::Esconde), ("Descansar abas quando a memória encher", self.cfg.abas_auto, Acao::AbasAuto),
-            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Lembrar o que deixou o PC lento", self.cfg.picos, Acao::Picos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes),
-            ("Virar uma linha fina quando cobrir uma janela", self.cfg.encolhe, Acao::Encolhe)]);
+            ("Num jogo, liberar memória e segurar avisos", self.cfg.jogo, Acao::Jogo), ("Lembrar o que deixou o PC lento", self.cfg.picos, Acao::Picos), ("Avisar quando sair versão nova", self.cfg.versoes, Acao::Versoes)]);
+        let (m, quando) = (y + 20.0, self.cfg.quando_traco());
+        let opcoes = [("Nunca", Traco::Nunca), ("Ao cobrir uma janela", Traco::AoCobrir), ("Sempre", Traco::Sempre)];
+        let mut x = LARG - 2.0 - opcoes.iter().map(|o| q.d.larg(o.0, F::T12) + 26.0).sum::<f32>();
+        q.texto("Virar linha fina", F::T13, ret(14.0, y + 2.0, x, y + 22.0), AREIA, Em::Esq);
+        q.texto("Shift 2 vezes com a ilha aberta", F::T12, ret(14.0, y + 19.0, x, y + 37.0), NEVOA, Em::Esq);
+        for (s, t) in opcoes { x = self.escolha(q, x, m, s, quando == t, Acao::Traco(t)) }
+        y += 39.0;
+        q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
         for (id, nome, a) in [(ABRIR, "Abrir e fechar a ilha", self.cfg.abrir), (MIC, "Silenciar o microfone", self.cfg.mic), (LIBERA, "Liberar memória", self.cfg.libera)] {
             let m = y + 20.0;
             let s = if self.grava == Some(id) { "Aperte as teclas…".into() } else { a.map_or("Nenhum".into(), |a| a.nome()) };

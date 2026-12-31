@@ -64,8 +64,10 @@ processador, medidos com o Gerenciador de Tarefas no PC em que foi desenvolvida.
 - Arraste a ilha para qualquer borda. Nas laterais, ela fica na vertical.
 - Se ela cobrir algo que você quer ver ou clicar, passe o mouse nela com o **Ctrl** apertado: ela some na hora e volta quando
   o mouse sai dali.
-- **Virar uma linha fina quando cobrir uma janela**, na engrenagem, deixa só um traço no lugar dela. Pare o mouse no traço
-  para abrir. Ele fica colorido quando uma sessão do Claude espera você ou parou com erro.
+- **Virar linha fina**, na engrenagem, deixa só um traço no lugar dela: sempre, ou só quando ela cobrir uma janela. Pare o
+  mouse no traço para abrir. Ele fica colorido quando uma sessão do Claude espera você ou parou com erro.
+- Com a ilha aberta, aperte **Shift** duas vezes para trocar na hora entre a ilha normal e a linha fina. A escolha fica
+  guardada. Quem usa a linha só ao cobrir uma janela volta a isso na segunda troca.
 - Escolha o que aparece, a transparência, o tamanho, os cantos, um dos 8 temas e a cor de destaque.
 - Por padrão, ela não aparece quando você compartilha ou captura a tela.
 
@@ -206,8 +208,13 @@ telas** só avisa, pelo mesmo motivo.
 | `Ctrl+Alt+F9` | Abre e fecha a ilha |
 | `Ctrl+Alt+F10` | Silencia o microfone |
 | `Ctrl+Alt+F11` | Libera memória |
+| `Shift` duas vezes, com a ilha aberta | Troca entre a ilha normal e a linha fina |
 
-Dá para trocar os três na engrenagem.
+Dá para trocar os três primeiros na engrenagem. Sobre o Shift:
+- Ele também chega ao programa que está na frente. Em alguns, como os da JetBrains, apertar duas vezes abre uma busca.
+- Com um programa de administrador na frente, como o Gerenciador de Tarefas, o Windows não mostra o Shift à ilha. Clique em
+  outra janela antes, ou troque na engrenagem.
+- Cinco vezes seguidas é outro atalho, o das Teclas de Aderência do Windows. Se ele perguntar, responda Não.
 
 ## Compilar
 
