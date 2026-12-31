@@ -5,11 +5,12 @@
 use crate::leitura::nome_curto;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Wdk::Graphics::Direct3D::*;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAYCONFIG_PATH_ACTIVE, DISPLAY_DEVICEW};
+use windows::Win32::System::EventLog::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// Uma tela conectada. Apagada (`ativa` falso), o tamanho e a frequência são zero: o Windows só os sabe das acesas.
@@ -251,57 +252,182 @@ fn restaura(volta: &Config) {
     for q in [SDC_TOPOLOGY_INTERNAL, SDC_USE_DATABASE_CURRENT] { if aplica(q) && acesa() { return } }
 }
 
-// ---------------------------------------------------------------- placa que não iniciou
+// ---------------------------------------------------------------- placa que falhou
 
-/// O que o Windows diz de uma placa de vídeo que está ali mas não funciona. Uma externa, por USB4, às vezes trava ao ser
-/// ligada com o PC em uso: a tela dela fica sem imagem, e o defeito não é do monitor nem do cabo dele.
-fn placas_paradas() -> Vec<String> {
-    use windows::core::w;
+/// Uma placa de vídeo que o Windows vê: o caminho dela, que é sempre o mesmo, e o código do problema, zero se não há.
+struct Presente { id: String, problema: u32 }
+
+/// O que o Windows diz das placas de vídeo ligadas. Uma externa, por USB4, às vezes trava ao ser ligada com o PC em uso:
+/// a tela dela fica sem imagem, e o defeito não é do monitor nem do cabo dele.
+fn presentes() -> Vec<Presente> {
     use windows::Win32::Devices::DeviceAndDriverInstallation::*;
-    let classe = w!("{4d36e968-e325-11ce-bfc1-08002be10318}"); // adaptadores de vídeo
+    let classe = HSTRING::from(VIDEO);
     let mut v = Vec::new();
     unsafe {
         let mut n = 0;
         let quais = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
-        if CM_Get_Device_ID_List_SizeW(&mut n, classe, quais) != CR_SUCCESS || n == 0 { return v }
+        if CM_Get_Device_ID_List_SizeW(&mut n, &classe, quais) != CR_SUCCESS || n == 0 { return v }
         let mut b = vec![0u16; n as usize];
-        if CM_Get_Device_ID_ListW(classe, &mut b, quais) != CR_SUCCESS { return v }
+        if CM_Get_Device_ID_ListW(&classe, &mut b, quais) != CR_SUCCESS { return v }
         for id in b.split(|&c| c == 0).filter(|s| !s.is_empty()) {
-            let id: Vec<u16> = id.iter().copied().chain([0]).collect();
+            let id = String::from_utf16_lossy(id);
             let (mut no, mut st, mut prob) = (0, CM_DEVNODE_STATUS_FLAGS(0), CM_PROB(0));
-            if CM_Locate_DevNodeW(&mut no, PCWSTR(id.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS || CM_Get_DevNode_Status(&mut st, &mut prob, no, 0) != CR_SUCCESS { continue }
-            if st & DN_HAS_PROBLEM == CM_DEVNODE_STATUS_FLAGS(0) || !conta(prob.0) { continue }
-            let mut nome = [0u16; 256];
-            let mut n = size_of_val(&nome) as u32;
-            let ok = CM_Get_DevNode_Registry_PropertyW(no, CM_DRP_DEVICEDESC, None, Some(nome.as_mut_ptr().cast()), &mut n, 0) == CR_SUCCESS;
-            v.push(if ok { nome_curto(&texto(&nome)).0 } else { "A placa de vídeo".into() });
+            if CM_Locate_DevNodeW(&mut no, &HSTRING::from(&id), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS || CM_Get_DevNode_Status(&mut st, &mut prob, no, 0) != CR_SUCCESS { continue }
+            v.push(Presente { id, problema: if st & DN_HAS_PROBLEM == CM_DEVNODE_STATUS_FLAGS(0) { 0 } else { prob.0 } });
         }
     }
     v
 }
-/// Desativada pela pessoa (22) ou esperando um reinício já pedido (14) não é defeito.
-fn conta(problema: u32) -> bool { problema != 0 && ![14, 22].contains(&problema) }
+/// Desativada pela pessoa (22), esperando um reinício já pedido (14), sem driver instalado (28), saindo (21) ou removida com
+/// segurança e ainda no cabo (47) não é defeito da placa.
+fn conta(problema: u32) -> bool { problema != 0 && ![14, 21, 22, 28, 47].contains(&problema) }
 
-/// Confere de vez em quando, e avisa uma vez de cada placa que parou. Duas leituras seguidas: ao ligar o cabo, ela passa
-/// uns segundos com problema antes de iniciar.
-pub fn vigia(avisa: impl Fn(String) + Send + 'static) {
+/// A classe dos adaptadores de vídeo.
+const VIDEO: &str = "{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// O nome curto da placa, pelo caminho dela. `None` se não é placa de vídeo. O registro guarda isso mesmo depois que ela
+/// sai, e é quando mais se precisa: a que falha some em menos de meio segundo.
+fn nome_da_placa(id: &str) -> Option<String> {
+    use windows::Win32::System::Registry::*;
+    let chave = HSTRING::from(format!("SYSTEM\\CurrentControlSet\\Enum\\{id}"));
+    let le = |valor: &str| unsafe {
+        let mut b = [0u16; 512];
+        let mut n = size_of_val(&b) as u32;
+        RegGetValueW(HKEY_LOCAL_MACHINE, &chave, &HSTRING::from(valor), RRF_RT_REG_SZ, None, Some(b.as_mut_ptr().cast()), Some(&mut n)).is_ok().then(|| texto(&b))
+    };
+    nome_do_registro(&le("ClassGUID")?, le("FriendlyName").or_else(|| le("DeviceDesc")).as_deref())
+}
+
+/// O texto vem como "@oem118.inf,%nvidia_dev.2c05%;NVIDIA GeForce RTX 5070 Ti".
+fn nome_do_registro(classe: &str, nome: Option<&str>) -> Option<String> {
+    if !classe.eq_ignore_ascii_case(VIDEO) { return None }
+    let n = nome.map(|n| if n.starts_with('@') { n.split_once(';').map_or("", |p| p.1) } else { n }.trim()).unwrap_or_default();
+    Some(if n.is_empty() { "A placa de vídeo".into() } else { nome_curto(n).0 })
+}
+
+/// O caminho do aparelho num evento 1011, que o Windows grava quando tira um que falhou.
+fn id_do_evento(xml: &str) -> Option<String> {
+    if !xml.contains(">1011</EventID>") { return None }
+    let depois = ["Name='DeviceInstanceId'>", "Name=\"DeviceInstanceId\">"].iter().find_map(|m| xml.split_once(m))?.1;
+    let id = depois.split_once('<')?.0.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&");
+    (!id.trim().is_empty()).then(|| id.trim().to_string())
+}
+
+/// As placas que o Windows tirou por falha e ainda não voltaram a funcionar. Some com o PC reiniciado, junto com a ilha.
+/// A que está ali com um problema fixo, como a falta do driver, não entra: ela não derruba o PC, e as telas das outras
+/// placas ainda podem ser procuradas.
+struct Falha { id: String, nome: String, quando: Instant }
+static FALHAS: Mutex<Vec<Falha>> = Mutex::new(Vec::new());
+
+fn anota(v: &mut Vec<Falha>, id: &str, nome: &str, agora: Instant) {
+    match v.iter_mut().find(|f| f.id.eq_ignore_ascii_case(id)) { Some(f) => f.quando = agora, None => v.push(Falha { id: id.into(), nome: nome.into(), quando: agora }) }
+}
+
+/// Tira as que voltaram. Numa que falhou e continua com problema, o tempo recomeça.
+fn confere(v: &mut Vec<Falha>, todas: &[Presente], agora: Instant) {
+    for f in v.iter_mut() { if todas.iter().any(|p| conta(p.problema) && p.id.eq_ignore_ascii_case(&f.id)) { f.quando = agora } }
+    v.retain(|f| !voltou(f, todas, agora));
+}
+
+/// Voltou a funcionar? Entre uma falha e outra ela passa um minuto iniciando, e nesse tempo o Windows não vê problema:
+/// só vale depois de bem mais que isso sem falhar.
+fn voltou(f: &Falha, presentes: &[Presente], agora: Instant) -> bool {
+    agora.duration_since(f.quando) >= Duration::from_secs(150) && presentes.iter().any(|p| p.problema == 0 && p.id.eq_ignore_ascii_case(&f.id))
+}
+
+/// A placa que o Windows tirou por falha e ainda não voltou, se houver. Nesse estado, mexer no vídeo pode derrubar o PC.
+pub fn falhou() -> Option<String> { FALHAS.lock().ok()?.first().map(|f| f.nome.clone()) }
+
+/// Os avisos de placa a que a pessoa já disse Ok, pelo título, que tem o nome dela.
+#[derive(Default)]
+pub struct Avisos { vistos: Vec<(String, Instant)> }
+impl Avisos {
+    pub fn ok(&mut self, titulo: &str, agora: Instant) {
+        self.vistos.retain(|v| v.0 != titulo);
+        self.vistos.push((titulo.into(), agora));
+    }
+    /// A placa falha a cada minuto: depois do Ok, meia hora sem repetir.
+    pub fn quieta(&self, titulo: &str, agora: Instant) -> bool { self.vistos.iter().any(|v| v.0 == titulo && agora.duration_since(v.1) < Duration::from_secs(30 * 60)) }
+}
+
+/// O nome da placa, e se o Windows acabou de tirá-la por falha.
+type Avisa = dyn Fn(String, bool) + Send + Sync;
+
+fn xml(evento: EVT_HANDLE) -> Option<String> {
+    let mut b = vec![0u16; 2048];
+    for _ in 0..2 {
+        let (mut usado, mut n) = (0, 0);
+        let r = unsafe { EvtRender(None, evento, EvtRenderEventXml.0, (b.len() * 2) as u32, Some(b.as_mut_ptr().cast()), &mut usado, &mut n) };
+        if r.is_ok() { return Some(texto(&b)) }
+        // O tamanho que faltou vem em bytes.
+        if usado as usize <= b.len() * 2 { return None }
+        b.resize(usado as usize / 2 + 1, 0);
+    }
+    None
+}
+
+/// Que placa de vídeo este evento diz que falhou: o caminho e o nome. A maioria dos eventos é de aparelhos USB.
+fn placa_do_evento(evento: EVT_HANDLE) -> Option<(String, String)> {
+    let id = id_do_evento(&xml(evento)?)?;
+    let nome = nome_da_placa(&id)?;
+    Some((id, nome))
+}
+
+const CANAL: PCWSTR = w!("Microsoft-Windows-Kernel-PnP/Device Management");
+const QUAIS: PCWSTR = w!("*[System[(EventID=1011)]]");
+
+/// O Windows chama isto, numa linha de execução dele, quando grava o evento.
+unsafe extern "system" fn chegou_evento(acao: EVT_SUBSCRIBE_NOTIFY_ACTION, avisa: *const core::ffi::c_void, evento: EVT_HANDLE) -> u32 {
+    if acao == EvtSubscribeActionDeliver {
+        if let Some((id, nome)) = placa_do_evento(evento) { if let Ok(mut v) = FALHAS.lock() { anota(&mut v, &id, &nome, Instant::now()) } (*avisa.cast::<Box<Avisa>>())(nome, true) }
+    }
+    0
+}
+
+/// O Windows pode chamar enquanto a ilha viver, então isto nunca é solto.
+fn para_sempre(avisa: impl Fn(String, bool) + Send + Sync + 'static) -> &'static Box<Avisa> {
+    let avisa: Box<Avisa> = Box::new(avisa);
+    Box::leak(Box::new(avisa))
+}
+
+/// Pede ao Windows que avise de cada falha, sem administrador e sem ficar perguntando.
+fn assina(avisa: &'static Box<Avisa>, desde: EVT_SUBSCRIBE_FLAGS) -> bool {
+    unsafe { EvtSubscribe(None, None, CANAL, QUAIS, None, Some((&raw const *avisa).cast()), Some(chegou_evento), desde.0) }.is_ok()
+}
+
+/// Avisa da placa que o Windows tirou por falha, na hora, e da que está ali com problema. Esta é conferida de vez em
+/// quando, e com duas leituras seguidas: ao ligar o cabo, ela passa uns segundos com problema antes de iniciar.
+pub fn vigia(avisa: impl Fn(String, bool) + Send + Sync + 'static) {
     if finge() { return }
-    let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
+    let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(move || {
+        let avisa = para_sempre(avisa);
+        assina(avisa, EvtSubscribeToFutureEvents);
         let (mut antes, mut ditas): (Vec<String>, Vec<String>) = Default::default();
         loop {
             std::thread::sleep(Duration::from_secs(20));
-            let v = placas_paradas();
+            let todas = presentes();
+            let v: Vec<String> = todas.iter().filter(|p| conta(p.problema)).map(|p| p.id.clone()).collect();
             ditas.retain(|d| v.contains(d));
-            for p in v.iter().filter(|p| antes.contains(p)) { if !ditas.contains(p) { ditas.push(p.clone()); avisa(p.clone()) } }
+            for id in v.iter().filter(|p| antes.contains(p)) {
+                if ditas.contains(id) { continue }
+                if let Some(nome) = nome_da_placa(id) { ditas.push(id.clone()); avisa(nome, false) }
+            }
             antes = v;
+            if let Ok(mut f) = FALHAS.lock() { confere(&mut f, &todas, Instant::now()) }
         }
     });
 }
 
-/// `procura`, já em texto para a ilha.
+/// `procura`, já em texto para a ilha. Com uma placa que o Windows tirou por falha, nem procura: só reiniciar resolve, e
+/// cada tentativa é mais uma chance de travar o PC antes de a pessoa salvar o que está fazendo. Com uma que só está com
+/// problema, procura e fala dela no fim.
 pub fn procura_e_conta() -> String {
+    let caiu = || falhou().map(|p| format!("{p} falhou: salve tudo e reinicie com ela ligada"));
+    if let Some(s) = caiu() { return s }
     let r = procura();
-    match placas_paradas().first() { Some(p) => format!("{p} não iniciou: reinicie o PC com ela ligada"), None => r.unwrap_or_else(|e| e) }
+    if finge() { return r.unwrap_or_else(|e| e) }
+    let parada = || presentes().iter().filter(|p| conta(p.problema)).find_map(|p| nome_da_placa(&p.id)).map(|p| format!("{p} não iniciou: reinicie o PC com ela ligada"));
+    caiu().or_else(parada).unwrap_or_else(|| r.unwrap_or_else(|e| e))
 }
 
 // ---------------------------------------------------------------- reiniciar o vídeo
@@ -355,11 +481,120 @@ mod testes {
     fn lg(ativa: bool) -> Lida { l("lg", "LG ULTRAWIDE", "DisplayPort", ativa) }
 
     #[test]
-    fn so_defeito_de_verdade_conta() { for (p, c) in [(0, false), (22, false), (14, false), (43, true), (10, true), (31, true)] { assert_eq!(conta(p), c, "{p}") } }
-    /// Só lê: diz quais placas de vídeo o Windows dá como paradas agora.
+    fn so_defeito_de_verdade_conta() { for (p, c) in [(0, false), (22, false), (14, false), (28, false), (21, false), (47, false), (43, true), (10, true), (31, true), (24, true)] { assert_eq!(conta(p), c, "{p}") } }
+    /// Só lê: diz o que o Windows acha das placas de vídeo agora.
     #[test]
     #[ignore]
-    fn placas_agora() { println!("PARADAS {:?}", placas_paradas()) }
+    fn placas_agora() { for p in presentes() { println!("{:?} problema {} {}", nome_da_placa(&p.id), p.problema, p.id) } }
+
+    const RTX: &str = r"PCI\VEN_10DE&DEV_2C05&SUBSYS_12345678&REV_A1\0123456789ABCDEF00";
+    /// Um evento de verdade, sem o nome do PC e com outro número de série.
+    fn evento(id: &str) -> String {
+        format!("<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Kernel-PnP' Guid='{{9c205a39-1250-487d-abd7-e831c6290539}}'/><EventID>1011</EventID><Version>0</Version><Level>3</Level><EventRecordID>3655</EventRecordID><Channel>Microsoft-Windows-Kernel-PnP/Device Management</Channel></System><EventData><Data Name='DeviceInstanceId'>{id}</Data><Data Name='DeviceCount'>1</Data></EventData></Event>")
+    }
+
+    #[test]
+    fn aparelho_do_evento() {
+        let e = evento(&RTX.replace('&', "&amp;"));
+        assert_eq!(id_do_evento(&e).as_deref(), Some(RTX));
+        assert_eq!(id_do_evento(&e.replace('\'', "\"")).as_deref(), Some(RTX));
+        assert_eq!(id_do_evento(&evento("A&amp;lt;B")).as_deref(), Some("A&lt;B"), "o & é o último a voltar");
+        for r in ["", "<Event/>", &evento(""), &evento(" "), &e.replace("1011", "1010"), &e[..e.find("&amp;SUBSYS").unwrap()]] { assert_eq!(id_do_evento(r), None, "{r}") }
+    }
+
+    #[test]
+    fn nome_pelo_registro() {
+        let n = |s| nome_do_registro(VIDEO, Some(s)).unwrap();
+        assert_eq!(n("@oem118.inf,%nvidia_dev.2c05%;NVIDIA GeForce RTX 5070 Ti"), "RTX 5070 Ti");
+        assert_eq!(n("@oem258.inf,%intel_dev_b080%;Intel(R) Arc(TM) B390 GPU"), "Intel Arc B390");
+        assert_eq!(n("NVIDIA GeForce RTX 5070 Ti"), "RTX 5070 Ti");
+        for s in ["", "@oem118.inf,%x%", "@oem118.inf,%x%; "] { assert_eq!(n(s), "A placa de vídeo", "{s}") }
+        assert_eq!(nome_do_registro(&VIDEO.to_uppercase(), None).as_deref(), Some("A placa de vídeo"));
+        assert_eq!(nome_do_registro("{36fc9e60-c465-11cf-8056-444553540000}", Some("@usb.inf,%x%;USB Composite Device")), None);
+    }
+
+    #[test]
+    fn depois_do_ok_fica_quieta_meia_hora() {
+        let (mut a, t) = (Avisos::default(), Instant::now());
+        let m = |n: u64| t + Duration::from_secs(n * 60);
+        assert!(!a.quieta("RTX", t), "ainda não disse Ok");
+        a.ok("RTX", t);
+        assert!(a.quieta("RTX", m(29)) && !a.quieta("RTX", m(30)) && !a.quieta("Arc", m(1)));
+        a.ok("RTX", m(40));
+        assert!(a.quieta("RTX", m(69)) && a.vistos.len() == 1);
+    }
+
+    #[test]
+    fn so_voltou_depois_de_um_tempo_sem_falhar() {
+        let t = Instant::now();
+        let f = Falha { id: RTX.into(), nome: "RTX".into(), quando: t };
+        let p = |problema| [Presente { id: RTX.to_lowercase(), problema }];
+        let s = |n| t + Duration::from_secs(n);
+        assert!(!voltou(&f, &p(0), s(62)), "está só iniciando de novo");
+        assert!(voltou(&f, &p(0), s(150)));
+        assert!(!voltou(&f, &p(43), s(900)) && !voltou(&f, &[], s(900)));
+    }
+
+    /// Um problema fixo não impede de procurar as telas; uma falha impede, até a placa ficar bem por um tempo.
+    #[test]
+    fn so_a_que_o_windows_tirou_impede_de_procurar() {
+        let t = Instant::now();
+        let s = |n| t + Duration::from_secs(n);
+        let p = |problema| [Presente { id: RTX.to_lowercase(), problema }];
+        let mut v = Vec::new();
+        for problema in [12, 28, 43] { confere(&mut v, &p(problema), t); assert!(v.is_empty(), "{problema}") }
+        anota(&mut v, RTX, "RTX", t);
+        anota(&mut v, &RTX.to_lowercase(), "RTX", s(60));
+        assert_eq!(v.len(), 1);
+        confere(&mut v, &p(0), s(200));
+        assert_eq!(v.len(), 1, "a última falha foi há 140 s");
+        // Saiu, ou ficou com problema: continua, e o tempo só conta de quando ela fica bem.
+        confere(&mut v, &[], s(400));
+        confere(&mut v, &p(43), s(500));
+        confere(&mut v, &p(0), s(640));
+        assert_eq!(v.len(), 1);
+        confere(&mut v, &p(0), s(650));
+        assert!(v.is_empty());
+    }
+
+    /// As falhas que o Windows já registrou: as placas reconhecidas, quantas são da NVIDIA só pelo texto do evento, e o
+    /// total. A conta pelo texto não passa pelas funções da ilha, para mostrar se elas deixarem de reconhecer.
+    fn registradas() -> (Vec<String>, usize, usize) {
+        let mut placas: Vec<String> = Vec::new();
+        let (mut nvidia, mut total) = (0, 0);
+        unsafe {
+            let h = EvtQuery(None, CANAL, QUAIS, EvtQueryChannelPath.0).unwrap();
+            let (mut e, mut n) = ([0isize; 16], 0);
+            while EvtNext(h, &mut e, 2000, 0, &mut n).is_ok() && n > 0 {
+                for &e in &e[..n as usize] { total += 1; nvidia += xml(EVT_HANDLE(e)).unwrap().contains(r"PCI\VEN_10DE&amp;") as usize; placas.extend(placa_do_evento(EVT_HANDLE(e)).map(|p| p.1)); let _ = EvtClose(EVT_HANDLE(e)); }
+            }
+            let _ = EvtClose(h);
+        }
+        (placas, nvidia, total)
+    }
+
+    /// Só lê: passa as falhas registradas neste PC, todas da placa NVIDIA, pelas mesmas funções. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn falhas_ja_registradas() {
+        let (placas, nvidia, total) = registradas();
+        println!("FALHAS {} de placa de vídeo em {total} registradas, {nvidia} da NVIDIA: {placas:?}", placas.len());
+        assert!(nvidia > 0, "sem nenhuma registrada, isto não prova nada");
+        assert_eq!(placas.len(), nvidia);
+    }
+
+    /// Só lê: a mesma assinatura da ilha, mas desde o começo do registro, para ver o Windows chamar. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn o_windows_chama() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let avisa = para_sempre(|_, _| { N.fetch_add(1, std::sync::atomic::Ordering::Relaxed); });
+        assert!(assina(avisa, EvtSubscribeStartAtOldestRecord));
+        std::thread::sleep(Duration::from_secs(3));
+        let (n, nvidia) = (N.load(std::sync::atomic::Ordering::Relaxed), registradas().1);
+        println!("CHAMADAS {n} de {nvidia} e falhou() diz {:?}", falhou());
+        assert!(nvidia > 0 && n == nvidia && falhou().is_some());
+    }
 
     #[test]
     fn conector_pelo_numero() {

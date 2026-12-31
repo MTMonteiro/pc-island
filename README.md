@@ -5,8 +5,8 @@ e abre quando você passa o mouse.
 
 <img src="imagens/som.png" width="366" alt="Tela de som da ilha, com o volume de cada aba do navegador">
 
-É escrita em Rust com as APIs nativas do Windows. Em repouso, usa cerca de 5 MB de memória e 0,3% de um núcleo do
-processador, medidos no PC em que foi desenvolvida.
+É escrita em Rust com as APIs nativas do Windows. Em repouso, usa de 5 a 12 MB de memória e até 0,4% de um núcleo do
+processador, medidos com o Gerenciador de Tarefas no PC em que foi desenvolvida.
 
 ## O que ela faz
 
@@ -15,7 +15,7 @@ processador, medidos no PC em que foi desenvolvida.
 - Lista os apps que mais pesam e permite encerrá-los.
 - Liga e para o WSL.
 - **Ver picos** lembra o que deixou o PC lento nos últimos 7 dias, e quem foi o culpado.
-- Avisa quando uma placa de vídeo está ligada mas não iniciou, e ajuda quando um monitor fica sem imagem.
+- Avisa na hora em que uma placa de vídeo falha, a tempo de você salvar tudo, e ajuda quando um monitor fica sem imagem.
 - **Liberar memória** descansa abas paradas e recolhe a memória de programas em segundo plano. Os programas continuam
   abertos, e os que estão à vista não são tocados.
 
@@ -25,17 +25,20 @@ processador, medidos no PC em que foi desenvolvida.
 - Ajusta o volume de cada app e de cada aba do navegador.
 - Troca a saída de som e o microfone.
 - Mostra a música que está tocando.
-- Avisa quando o microfone ou a câmera estão em uso e silencia o microfone.
+- Avisa quando o microfone ou a câmera estão em uso e silencia o microfone. Um fone ligado depois disso também fica mudo.
 
 **Foco**
 - Tem pomodoro, lembrete de pausa e avisos de rotina.
-- **Modo jogo:** quando um jogo abre, libera memória e segura os avisos até você sair dele.
+- **Modo jogo:** quando um jogo abre, libera memória e segura os avisos até você sair dele. Passam só o que você pedir por
+  atalho, o aviso de placa de vídeo falhando, o de um microfone novo que também ficou mudo e, se o jogo não cobrir a tela em
+  que a ilha está, o de memória cheia.
 
 **Claude Code**
 - Avisa quando uma sessão termina, para com erro ou espera uma resposta sua. Um clique leva até ela.
 - Funciona com sessões do app do Claude, do terminal e do VS Code, no Windows e no WSL.
 - Mostra quanto do limite da sessão e da semana já foi usado, e quando renova. Avisa em 80%, em 95% e quando renova.
-- Não deixa o PC dormir enquanto uma sessão trabalha.
+- Não deixa o PC dormir enquanto uma sessão trabalha, por até 3 horas sem notícia dela. Na bateria, o Windows ainda pode
+  suspender, e com 15% ou menos a ilha deixa.
 
 <img src="imagens/claude.png" width="366" alt="Lista de sessões do Claude Code na ilha">
 
@@ -81,6 +84,9 @@ programa, e a ilha mostra o passo a passo em **Som > Instalar extensão**:
 
 Depois, recarregue as abas que já estavam abertas. Até agora, a extensão só foi testada no Chrome.
 
+Quando uma versão nova da ilha trouxer uma extensão nova, clique em recarregar nessa mesma página. A tela **Som** lembra
+disso enquanto a antiga estiver em uso.
+
 A extensão pede acesso a todos os sites porque ajusta o volume dentro de cada página. Ela só conversa com a ilha, no
 próprio PC, e não envia nada para a internet.
 
@@ -121,12 +127,16 @@ A ilha nunca liga o WSL para procurar.
 ## PC lento e monitor sem imagem
 
 Em **Uso**, o botão **Ver picos** troca a lista de apps pelo que levou o processador ou a memória ao limite por mais de 20
-segundos. A ilha grava isso num arquivo só no seu PC; dá para desligar em **Lembrar o que deixou o PC lento**.
+segundos. A ilha grava isso num arquivo só no seu PC; dá para desligar em **Lembrar o que deixou o PC lento**, e desligar
+apaga a lista.
 
 Na engrenagem, a linha **Monitor sem imagem** tem dois botões. **Procurar telas** faz o Windows conferir as saídas de vídeo
-e acender o que estiver ligado. **Reiniciar o vídeo** usa o atalho Win+Ctrl+Shift+B do Windows. Nenhum dos dois resolve uma
-placa de vídeo que não iniciou, como pode acontecer com uma placa externa ligada com o PC em uso: nesse caso a ilha avisa,
-e o que resolve é reiniciar o PC.
+e acender o que estiver ligado. **Reiniciar o vídeo** usa o atalho Win+Ctrl+Shift+B do Windows.
+
+Nenhum dos dois resolve uma placa de vídeo que falhou, como pode acontecer com uma placa externa ligada com o PC em uso.
+Nesse caso a ilha avisa na primeira falha. Salve tudo e reinicie o PC com a placa ligada, sem tirar e recolocar o cabo:
+mexer nele nessa hora pode travar o Windows. Enquanto a placa estiver assim, **Reiniciar o vídeo** some e **Procurar
+telas** só avisa, pelo mesmo motivo.
 
 ## Atalhos
 

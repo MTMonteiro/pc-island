@@ -2,6 +2,9 @@
 
 Rode `python3 loja/monta.py` para gerar o pacote `loja/pc-island-extensao-<versão>.zip`.
 
+A 1.5.1 está em análise desde 30/12/2026, e a 1.6 só pode ir depois do resultado. Se for preciso refazer a 1.5.1, monte o
+pacote a partir da versão `v0.6.0`: aqui o código já é o da 1.6.
+
 ## Passos
 
 1. Entre no [painel do desenvolvedor](https://chrome.google.com/webstore/devconsole) com a sua conta do Google, com a
@@ -28,7 +31,8 @@ Rode `python3 loja/monta.py` para gerar o pacote `loja/pc-island-extensao-<vers�
 > - veja as abas que estão tocando som e as reuniões abertas;
 > - abaixe a música sem mexer no volume da reunião;
 > - silencie uma aba sem precisar achá-la;
-> - descanse abas paradas quando a memória encher. Abas com texto digitado, fixadas ou com som ficam como estão.
+> - descanse abas paradas quando a memória encher. Abas com texto digitado, fixadas, com som, de sites que mandam
+>   notificações ou que pediriam confirmação para sair ficam como estão, e os PDFs também.
 >
 > Precisa do programa PC Island instalado. Sozinha, a extensão não faz nada.
 > Baixe em https://github.com/MTMonteiro/pc-island
@@ -47,7 +51,7 @@ mesmo computador.
 | Permissão | Justificativa |
 |---|---|
 | `tabs` | Ler título, endereço e estado de som das abas, para listar as que tocam som ou estão numa reunião, e descansar as paradas |
-| `scripting` | Ajustar o volume dos vídeos e áudios dentro da página, e conferir se há texto digitado antes de descansar a aba |
+| `scripting` | Ajustar o volume dos vídeos e áudios dentro da página e, antes de descansar a aba, conferir se há texto digitado, se a página pediria confirmação para sair e se o site pode mandar notificações |
 | `storage` | Lembrar o volume de cada aba enquanto o navegador está aberto |
 | `nativeMessaging` | Conversar com o programa PC Island, no mesmo computador |
 | Acesso a todos os sites | O som pode vir de qualquer site, e o volume só pode ser ajustado dentro da própria página |

@@ -13,7 +13,7 @@ pub const VERSAO: &str = match option_env!("PC_ISLAND_VERSAO_TESTE") { Some(v) =
 const ULTIMA: &str = "https://api.github.com/repos/MTMonteiro/pc-island/releases/latest";
 const BAIXAR: &str = "https://github.com/MTMonteiro/pc-island/releases/download/";
 const ARQUIVO: &str = "pc-island.exe";
-/// O que o executável novo responde a `--confere`, para saber que ele abre neste Windows.
+/// O que o executável novo responde a `--confere`, se conseguir fazer tudo que a ilha faz para abrir neste Windows.
 const CONFERE: i32 = 77;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +110,8 @@ pub fn instala(s: &Saida, n: Nova) {
 /// Argumentos usados durante uma troca. Devolve o código com que sair, se for o caso.
 pub fn no_comeco(args: &[String]) -> Option<i32> {
     match args.get(1).map(String::as_str) {
-        Some("--confere") => return Some(CONFERE),
+        // Abrir o arquivo não basta: ele também precisa ler as preferências e desenhar neste Windows.
+        Some("--confere") => return Some(if crate::confere() { CONFERE } else { 1 }),
         // A ilha antiga ainda está fechando: espera por ela, senão as duas se estranham.
         Some("--troca") => if let Some(pid) = args.get(2).and_then(|p| p.parse().ok()) { unsafe {
             if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map(|h| Owned::new(h)) { WaitForSingleObject(*h, 15_000); }
@@ -120,7 +121,8 @@ pub fn no_comeco(args: &[String]) -> Option<i32> {
     None
 }
 
-/// Apaga o que sobrou de trocas anteriores. O que ainda estiver em uso pelo navegador fica para a próxima.
+/// Apaga o que sobrou de trocas anteriores. Só depois de a versão nova provar que funciona: até lá, o executável antigo
+/// na mesma pasta é a única saída. O que ainda estiver em uso pelo navegador fica para a próxima.
 pub fn limpa() {
     let Some(p) = meu_exe().and_then(|e| Some(e.parent()?.to_path_buf())) else { return };
     for f in std::fs::read_dir(p).into_iter().flatten().flatten() {

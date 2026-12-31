@@ -39,12 +39,12 @@ pub struct Aba { pub conexao: u32, pub id: i64, pub titulo: String, pub vol: Vol
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Descanso { Esperando, Feito(usize) }
 
-struct Ligacao { n: u32, cano: Arc<Cano>, navegador: String, versao: String, abas: Vec<Aba>, paradas: Option<usize>, descanso: Option<Descanso> }
+struct Ligacao { n: u32, cano: Arc<Cano>, id: String, navegador: String, versao: String, abas: Vec<Aba>, paradas: Option<usize>, descanso: Option<Descanso> }
 impl Ligacao {
-    /// A extensão sabe descansar abas desde a 1.5. Das antigas não se espera resposta.
+    /// Só desde a 1.6 a extensão descansa abas sem perder um envio no meio ou um trabalho por salvar. Às antigas não se pede.
     fn descansa(&self) -> bool {
         let mut v = self.versao.split('.').map(|x| x.parse().unwrap_or(0u32));
-        (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (1, 5)
+        (v.next().unwrap_or(0), v.next().unwrap_or(0)) >= (1, 6)
     }
 }
 
@@ -53,9 +53,19 @@ pub struct Abas { l: Arc<Mutex<Vec<Ligacao>>> }
 
 impl Abas {
     pub fn conectado(&self) -> bool { !self.l.lock().unwrap().is_empty() }
+    /// Navegadores de mentira, um para cada versão da extensão.
+    #[cfg(test)]
+    pub fn com(versoes: &[&str]) -> Self {
+        let (abas, c) = (Abas::default(), Arc::new(Cano(INVALID_HANDLE_VALUE)));
+        for (i, v) in versoes.iter().enumerate() { abas.recebe(i as u32, &c, &mut ID.to_string(), Msg::Lista("Google Chrome".into(), v.to_string(), vec![])); }
+        abas
+    }
+    /// Algum navegador sabe descansar abas sem perder nada?
+    pub fn pode_descansar(&self) -> bool { self.l.lock().unwrap().iter().any(Ligacao::descansa) }
     /// O navegador ainda usa arquivos antigos da extensão? Quem recarrega é o usuário, para não cair no meio de uma chamada.
-    /// A da loja se atualiza sozinha e pode estar à frente da que vem na ilha: isso não é problema.
-    pub fn antiga(&self) -> bool { self.l.lock().unwrap().iter().any(|l| mais_velha(&l.versao, versao_nova())) }
+    /// A da loja se atualiza sozinha: pode estar à frente da que vem na ilha, e se estiver atrás não há o que a pessoa fazer.
+    /// Sem ID (ponte de antes da 0.6.1) quem entrega é o número: só a da loja foi 1.5.1.
+    pub fn antiga(&self) -> bool { self.l.lock().unwrap().iter().any(|l| l.id != ID_LOJA && !(l.id.is_empty() && l.versao == "1.5.1") && mais_velha(&l.versao, versao_nova())) }
     pub fn tem(&self, marca: &str) -> bool { self.l.lock().unwrap().iter().any(|l| l.navegador == marca) }
     /// Abas por navegador, com o nome que a extensão informou. Quem tem a extensão da loja e a instalada à mão ao mesmo
     /// tempo manda cada aba duas vezes: vale a primeira. O número da aba não se repete entre perfis do mesmo navegador.
@@ -68,9 +78,6 @@ impl Abas {
         r
     }
 
-    /// Pede um resumo de como a página toca o som, gravado em `diagnostico.txt`. Fica só neste PC.
-    pub fn diagnostica(&self, conexao: u32, id: i64) { if let Some(l) = self.l.lock().unwrap().iter().find(|l| l.n == conexao) { let _ = l.cano.quadro(&format!("diag {id}")); } }
-
     pub fn pede(&self, conexao: u32, id: i64, vol: Volume, so_mudo: bool) {
         let mut l = self.l.lock().unwrap();
         let Some(l) = l.iter_mut().find(|l| l.n == conexao) else { return };
@@ -81,7 +88,7 @@ impl Abas {
     /// Pergunta a cada navegador quantas abas estão sem uso há mais de `min` minutos. Avisa com `Evento::Abas`.
     pub fn conta_paradas(&self, min: u32) { for l in self.l.lock().unwrap().iter().filter(|l| l.descansa()) { let _ = l.cano.quadro(&format!("conta {min}")); } }
     /// Soma das últimas respostas; `None` se ninguém respondeu. É o máximo: as abas com algo digitado só são descobertas ao descansar.
-    pub fn paradas(&self) -> Option<usize> { self.l.lock().unwrap().iter().filter_map(|l| l.paradas).reduce(|a, b| a + b) }
+    pub fn paradas(&self) -> Option<usize> { soma_paradas(self.l.lock().unwrap().iter().filter_map(|l| Some((&*l.navegador, &*l.id, l.paradas?)))) }
 
     /// Tira da memória as abas sem uso há mais de `min` minutos. Avisa com `Evento::Abas`.
     pub fn descansa(&self, min: u32) {
@@ -96,18 +103,29 @@ impl Abas {
         l.iter_mut().filter_map(|l| match l.descanso.take()? { Descanso::Feito(n) => Some(n), _ => None }).reduce(|a, b| a + b)
     }
 
-    /// Guarda o que um navegador disse. `false` se não muda nada para a ilha.
-    fn recebe(&self, n: u32, cano: &Arc<Cano>, m: Msg) -> bool {
+    /// Guarda o que um navegador disse. `false` se não muda nada para a ilha. O ID da extensão chega antes da primeira
+    /// lista, quando a ligação ainda não conta como navegador: até lá fica em `id`, de quem atende.
+    fn recebe(&self, n: u32, cano: &Arc<Cano>, id: &mut String, m: Msg) -> bool {
         let mut l = self.l.lock().unwrap();
         match (l.iter_mut().find(|l| l.n == n), m) {
             (Some(l), Msg::Lista(_, versao, abas)) => (l.versao, l.abas) = (versao, abas),
-            (None, Msg::Lista(navegador, versao, abas)) => l.push(Ligacao { n, cano: cano.clone(), navegador, versao, abas, paradas: None, descanso: None }),
+            (None, Msg::Id(i)) => { *id = i; return false }
+            (None, Msg::Lista(navegador, versao, abas)) => l.push(Ligacao { n, cano: cano.clone(), id: id.clone(), navegador, versao, abas, paradas: None, descanso: None }),
             (Some(l), Msg::Paradas(q)) => l.paradas = Some(q),
             (Some(l), Msg::Descanso(q)) if l.descanso == Some(Descanso::Esperando) => l.descanso = Some(Descanso::Feito(q)),
             _ => return false,
         }
         true
     }
+}
+
+/// Soma as abas paradas de (navegador, ID da extensão, quantas). O mesmo ID duas vezes no navegador são dois perfis, com abas
+/// diferentes; IDs diferentes são a extensão da loja e a instalada à mão contando as mesmas abas, e vale a maior conta.
+/// Sem ID (ponte de antes da 0.6.1) não há como saber: soma, como sempre foi.
+fn soma_paradas<'a>(l: impl Iterator<Item = (&'a str, &'a str, usize)>) -> Option<usize> {
+    let mut s: Vec<(&str, &str, usize)> = Vec::new();
+    for (nav, id, q) in l { match s.iter_mut().find(|s| (s.0, s.1) == (nav, id)) { Some(s) => s.2 += q, None => s.push((nav, id, q)) } }
+    s.iter().filter(|a| a.1.is_empty() || !s.iter().any(|b| a.0 == b.0 && !b.1.is_empty() && (b.2, b.1) > (a.2, a.1))).map(|a| a.2).reduce(|a, b| a + b)
 }
 
 /// Canal local de mão dupla. Leitura e escrita correm ao mesmo tempo, por isso usam E/S sobreposta.
@@ -176,12 +194,9 @@ pub fn atende(abas: Abas, s: Saida) {
         let (abas, s) = (abas.clone(), s.clone());
         let _ = std::thread::Builder::new().stack_size(128 << 10).spawn(move || {
             let _ = cano.quadro("lista");
+            let mut id = String::new();
             while let Ok(b) = cano.le() {
-                match texto_json(&b).and_then(|t| separa(&t, n)) {
-                    Some(Msg::Diag(d)) => if let Some(p) = pasta() { let _ = std::fs::write(p.join("diagnostico.txt"), d); },
-                    Some(m) => if abas.recebe(n, &cano, m) { s.manda(Evento::Abas) },
-                    None => {}
-                }
+                if texto_json(&b).and_then(|t| separa(&t, n)).is_some_and(|m| abas.recebe(n, &cano, &mut id, m)) { s.manda(Evento::Abas) }
             }
             abas.l.lock().unwrap().retain(|l| l.n != n);
             s.manda(Evento::Abas);
@@ -190,15 +205,17 @@ pub fn atende(abas: Abas, s: Saida) {
 }
 
 #[derive(PartialEq, Debug)]
-enum Msg { Diag(String), Paradas(usize), Descanso(usize), Lista(String, String, Vec<Aba>) }
+enum Msg { Id(String), Paradas(usize), Descanso(usize), Lista(String, String, Vec<Aba>) }
 
 /// O tipo da mensagem vem na primeira linha; a lista de abas começa pelo nome do navegador.
 fn separa(t: &str, conexao: u32) -> Option<Msg> {
-    if let Some(d) = t.strip_prefix("diag\n") { return Some(Msg::Diag(d.into())) }
     let mut l = t.split('\n');
     let tipo = l.next()?;
     let mut num = || l.next()?.parse::<usize>().ok().filter(|n| *n < 100_000);
     match tipo {
+        // Veja `apresenta`.
+        "paradas" if t.starts_with("paradas\nid\n") => t.split('\n').nth(2).filter(|i| eh_id(i)).map(|i| Msg::Id(i.into())),
+        "diag" => None, // resumo que as extensões até a 1.5 mandavam
         "paradas" => { let n = num()?; num()?; Some(Msg::Paradas(n)) }
         "descanso" => num().map(Msg::Descanso),
         _ => interpreta(t, conexao).map(|(nav, versao, abas)| Msg::Lista(nav, versao, abas)),
@@ -235,11 +252,23 @@ fn texto_json(b: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&u))
 }
 
+/// O ID de uma extensão são 32 letras de "a" a "p".
+fn eh_id(i: &str) -> bool { i.len() == 32 && i.bytes().all(|c| (b'a'..=b'p').contains(&c)) }
+/// O navegador diz qual extensão abriu a ponte: "chrome-extension://<id>/".
+fn id_dos_args(args: impl Iterator<Item = String>) -> Option<String> {
+    args.filter_map(|a| Some(a.strip_prefix("chrome-extension://")?.trim_end_matches('/').to_string())).find(|i| eh_id(i))
+}
+
+/// A primeira mensagem da ponte, que não vem da extensão: de quem é esta ligação. Tem cara de contagem estragada para a ilha
+/// de antes da 0.6.1 descartar, em vez de achar que "id" é o nome do navegador.
+fn apresenta(id: &str) -> String { format!("paradas\\nid\\n{id}") }
+
 /// O navegador abriu este executável como ponte?
 pub fn eh_ponte(args: &[String]) -> bool { args.iter().any(|a| a.starts_with("chrome-extension://")) }
 
 /// Lado do navegador: repassa mensagens e reconecta se a ilha fechar e abrir. Acaba quando o navegador fecha.
 pub fn ponte() {
+    let id = id_dos_args(std::env::args());
     let atual: Arc<Mutex<Option<Arc<Cano>>>> = Default::default();
     let a = atual.clone();
     std::thread::spawn(move || {
@@ -260,6 +289,8 @@ pub fn ponte() {
         let h = unsafe { CreateFileW(&canal(), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_NONE, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, None) };
         if let Ok(h) = h {
             let c = Arc::new(Cano(h));
+            // Antes de liberar o canal para a extensão: a ilha precisa saber de quem é a primeira lista.
+            if let Some(id) = &id { let _ = c.quadro(&apresenta(id)); }
             *atual.lock().unwrap() = Some(c.clone());
             while let Ok(b) = c.le() {
                 let mut s = std::io::stdout().lock();
@@ -271,7 +302,8 @@ pub fn ponte() {
     }
 }
 
-pub(crate) fn pasta() -> Option<std::path::PathBuf> { Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("PC Island")) }
+/// A pasta de dados da ilha. Os testes ficam sem ela, para não ler nem mudar o que é de quem está usando o PC.
+pub(crate) fn pasta() -> Option<std::path::PathBuf> { if cfg!(test) { return None } Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("PC Island")) }
 
 fn grava(ext: &std::path::Path) -> Option<()> {
     std::fs::write(ext.join("fundo.js"), FUNDO).ok()?;
@@ -304,6 +336,8 @@ pub fn navegadores() -> Vec<Navegador> {
 pub fn prepara() -> Option<std::path::PathBuf> {
     if crate::som::SO.is_some() { return pasta_da_extensao() }
     let p = pasta()?;
+    // Sobra das versões até a 0.6.0, com o site de uma aba dentro.
+    let _ = std::fs::remove_file(p.join("diagnostico.txt"));
     let ext = p.join("extensao");
     std::fs::create_dir_all(&ext).ok()?;
     grava(&ext)?;
@@ -344,7 +378,9 @@ mod testes {
         let le = |m: &str| separa(&texto_json(m.as_bytes()).unwrap(), 3);
         assert_eq!(le(r#""paradas\n12\n40""#), Some(Msg::Paradas(12)));
         assert_eq!(le(r#""descanso\n0""#), Some(Msg::Descanso(0)));
-        assert_eq!(le(r#""diag\n[{\"a\": 1}]""#), Some(Msg::Diag("[{\"a\": 1}]".into())));
+        assert_eq!(le(r#""diag\n[{\"a\": 1}]""#), None, "extensão antiga");
+        assert_eq!(le(&format!(r#""paradas\nid\n{ID_LOJA}""#)), Some(Msg::Id(ID_LOJA.into())));
+        for ruim in ["paradas\\nid", "paradas\\nid\\n", "paradas\\nid\\nabc", "paradas\\nid\\nKEMDMHOBKCDAKMPGHNKABAKBAEKDPNNM"] { assert_eq!(le(&format!("\"{ruim}\"")), None, "{ruim}"); }
         for ruim in ["paradas", "paradas\\n3", "paradas\\nx\\n4", "paradas\\n-1\\n4", "paradas\\n99999999999999999999\\n4", "descanso", "descanso\\n", "descanso\\n1.5"] {
             assert_eq!(le(&format!("\"{ruim}\"")), None, "{ruim}");
         }
@@ -365,15 +401,16 @@ mod testes {
         let abas = Abas::default();
         let (novo, antigo) = (["n1", "n2"].map(par), par("velho"));
         let ouve = |c: &Cano| String::from_utf8(c.le().unwrap()).unwrap();
-        let diz = |n: u32, c: &Arc<Cano>, t: &str| abas.recebe(n, c, separa(t, n).unwrap());
+        let diz = |n: u32, c: &Arc<Cano>, t: &str| abas.recebe(n, c, &mut String::new(), separa(t, n).unwrap());
         assert!(!diz(1, &novo[0].0, "paradas\n3\n9"), "ainda não se apresentou");
         abas.descansa(30);
         assert_eq!((abas.paradas(), abas.descansadas()), (None, None));
-        diz(9, &antigo.0, "Brave\t1.4");
+        diz(9, &antigo.0, "Brave\t1.5.1");
         abas.conta_paradas(30);
         abas.descansa(30);
-        assert_eq!((abas.paradas(), abas.descansadas()), (None, None));
-        for (i, c) in novo.iter().enumerate() { diz(i as u32 + 1, &c.0, "Google Chrome\t1.5"); }
+        assert_eq!((abas.paradas(), abas.descansadas(), abas.conectado(), abas.pode_descansar()), (None, None, true, false));
+        for (i, c) in novo.iter().enumerate() { diz(i as u32 + 1, &c.0, "Google Chrome\t1.6"); }
+        assert!(abas.pode_descansar());
 
         abas.conta_paradas(30);
         for c in &novo { assert_eq!(ouve(&c.1), "\"conta 30\""); }
@@ -389,7 +426,7 @@ mod testes {
         for c in &novo { assert_eq!(ouve(&c.1), "\"descansa 45\""); }
         diz(1, &novo[0].0, "descanso\n2");
         assert_eq!(abas.descansadas(), None, "falta o outro navegador");
-        diz(2, &novo[1].0, "Google Chrome\t1.5"); // uma lista no meio não apaga a espera nem a conta
+        diz(2, &novo[1].0, "Google Chrome\t1.6"); // uma lista no meio não apaga a espera nem a conta
         assert_eq!((abas.descansadas(), abas.paradas()), (None, Some(7)));
         diz(2, &novo[1].0, "descanso\n0");
         assert_eq!((abas.descansadas(), abas.descansadas()), (Some(2), None));
@@ -405,8 +442,46 @@ mod testes {
     fn extensao_instalada_duas_vezes_nao_repete_abas() {
         let abas = Abas::default();
         let c = ["d1", "d2", "d3"].map(par);
-        for (i, t) in ["Google Chrome\t1.5\n7\t100\t0\t1\tA\n8\t100\t0\t1\tB", "Google Chrome\t1.5\n7\t100\t0\t1\tA\n9\t100\t0\t1\tC", "Brave\t1.5\n7\t100\t0\t1\tD"].iter().enumerate() { abas.recebe(i as u32 + 1, &c[i].0, separa(t, i as u32 + 1).unwrap()); }
+        for (i, t) in ["Google Chrome\t1.5\n7\t100\t0\t1\tA\n8\t100\t0\t1\tB", "Google Chrome\t1.5\n7\t100\t0\t1\tA\n9\t100\t0\t1\tC", "Brave\t1.5\n7\t100\t0\t1\tD"].iter().enumerate() { abas.recebe(i as u32 + 1, &c[i].0, &mut String::new(), separa(t, i as u32 + 1).unwrap()); }
         assert_eq!(abas.todas().iter().map(|(_, v)| v.iter().map(|a| a.id).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![7, 8], vec![9], vec![7]]);
+    }
+    #[test]
+    fn a_ponte_diz_de_quem_e_a_ligacao() {
+        let args = |v: &[&str]| id_dos_args(v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter());
+        assert_eq!(args(&["pc-island.exe", &format!("chrome-extension://{ID}/"), "--parent-window=0"]).as_deref(), Some(ID));
+        for ruim in [&["pc-island.exe"][..], &["x", "chrome-extension://"], &["x", "chrome-extension://a\"b/"]] { assert_eq!(args(ruim), None) }
+
+        let abas = Abas::default();
+        let (ilha, ponte) = par("id");
+        ponte.quadro(&apresenta(ID_LOJA)).unwrap();
+        ponte.quadro("Google Chrome\\t1.5.1").unwrap();
+        let mut id = String::new();
+        let mut le = || abas.recebe(1, &ilha, &mut id, separa(&texto_json(&ilha.le().unwrap()).unwrap(), 1).unwrap());
+        assert!(!le() && !abas.conectado(), "só o ID ainda não é um navegador");
+        assert!(le() && abas.tem("Google Chrome"));
+        assert_eq!(abas.l.lock().unwrap()[0].id, ID_LOJA);
+    }
+    #[test]
+    fn so_a_instalada_a_mao_pede_para_recarregar() {
+        let antiga = |l: &[(&str, &str)]| {
+            let (abas, c) = (Abas::default(), Arc::new(Cano(INVALID_HANDLE_VALUE)));
+            for (i, (id, v)) in l.iter().enumerate() { abas.recebe(i as u32, &c, &mut id.to_string(), Msg::Lista("Google Chrome".into(), v.to_string(), vec![])); }
+            abas.antiga()
+        };
+        assert!(antiga(&[(ID, "1.5")]) && antiga(&[("", "1.5")]) && antiga(&[(ID_LOJA, "1.5.1"), (ID, "1.5")]));
+        assert!(!antiga(&[(ID_LOJA, "1.5.1")]) && !antiga(&[("", "1.5.1")]) && !antiga(&[(ID_LOJA, "1.5.1"), (ID, versao_nova())]) && !antiga(&[]));
+    }
+    #[test]
+    fn a_mesma_aba_parada_conta_uma_vez() {
+        let s = |l: &[(&str, &str, usize)]| soma_paradas(l.iter().copied());
+        assert_eq!(s(&[]), None);
+        assert_eq!(s(&[("Chrome", ID, 3), ("Chrome", ID_LOJA, 3)]), Some(3), "as duas cópias no mesmo navegador");
+        assert_eq!(s(&[("Chrome", ID, 3), ("Chrome", ID, 4)]), Some(7), "dois perfis");
+        assert_eq!(s(&[("Chrome", ID, 3), ("Chrome", ID_LOJA, 6), ("Chrome", ID, 4)]), Some(7));
+        assert_eq!(s(&[("Chrome", ID, 3), ("Brave", ID_LOJA, 2)]), Some(5), "navegadores diferentes");
+        assert_eq!(s(&[("Chrome", "", 3), ("Chrome", "", 4)]), Some(7), "ponte antiga");
+        assert_eq!(s(&[("Chrome", "", 3), ("Chrome", ID, 4), ("Chrome", ID_LOJA, 4)]), Some(7));
+        assert_eq!(s(&[("Chrome", ID, 0), ("Chrome", ID_LOJA, 0)]), Some(0));
     }
     #[test]
     fn so_versao_menor_e_antiga() {
@@ -414,9 +489,9 @@ mod testes {
         assert!(!mais_velha("1.5", "1.5") && !mais_velha("1.5.0", "1.5"));
     }
     #[test]
-    fn so_a_extensao_nova_descansa_abas() {
-        let l = |v: &str| Ligacao { n: 1, cano: Arc::new(Cano(INVALID_HANDLE_VALUE)), navegador: String::new(), versao: v.into(), abas: vec![], paradas: None, descanso: None }.descansa();
-        for v in ["1.5", "1.5.1", "1.10", "2", "2.0", versao_nova()] { assert!(l(v), "{v}") }
-        for v in ["", "1", "1.4", "1.4.9", "0.9", "lixo"] { assert!(!l(v), "{v}") }
+    fn so_a_extensao_que_nao_perde_nada_descansa_abas() {
+        let l = |v: &str| Ligacao { n: 1, cano: Arc::new(Cano(INVALID_HANDLE_VALUE)), id: String::new(), navegador: String::new(), versao: v.into(), abas: vec![], paradas: None, descanso: None }.descansa();
+        for v in ["1.6", "1.6.1", "1.10", "2", "2.0", versao_nova()] { assert!(l(v), "{v}") }
+        for v in ["", "1", "1.4", "1.5", "1.5.1", "0.9", "lixo"] { assert!(!l(v), "{v}") }
     }
 }

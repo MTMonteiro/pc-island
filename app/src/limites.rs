@@ -6,14 +6,22 @@ use crate::trabalho::{agora, wsl_com, Evento, Saida};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Limite { pub nome: String, pub pct: f32, pub volta: Option<i64> }
 /// Uma conta do Claude, com a hora em que os números foram lidos. Sem limites, é uma conta que precisa entrar de novo.
+/// `n` é o número dela, que não muda: o lugar na ordem guardada nas preferências.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Conta { pub id: String, pub nome: String, email: String, perfil: String, pub onde: &'static str, pub lido: i64, pub limites: Vec<Limite> }
+pub struct Conta { pub id: String, pub nome: String, email: String, perfil: String, pub onde: &'static str, pub lido: i64, pub limites: Vec<Limite>, pub n: usize }
+/// O que cada lado respondeu. `None` é um lado que não respondeu: as contas de lá continuam existindo.
+/// `falta` diz que o WSL respondeu, mas o arquivo de algum perfil não deu para ler: não se sabe que conta está nele.
+pub struct Lido { pub wsl: Option<Vec<Conta>>, pub windows: Option<Vec<Conta>>, pub falta: bool, pub perguntou: bool }
+/// De onde ler: perguntar aos dois lados, só ao WSL, ou apenas olhar o que o Claude Code guardou.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Leitura { Tudo, SoWsl, Guardado }
 
 /// Segundos desde 1970 de uma data como "2026-12-30T16:40:00+00:00".
 fn instante(s: &str) -> Option<i64> {
@@ -73,7 +81,7 @@ fn do_arquivo(json: &str, onde: &'static str) -> Option<Conta> {
     let dono = raiz.campo("oauthAccount")?;
     let id = dono.diz("accountUuid");
     if id.is_empty() { return None }
-    let mut c = Conta { id: id.into(), nome: dono.diz("emailAddress").split('@').next().unwrap_or("").into(), email: dono.diz("emailAddress").into(), perfil: String::new(), onde, lido: 0, limites: vec![] };
+    let mut c = Conta { id: id.into(), nome: dono.diz("emailAddress").split('@').next().unwrap_or("").into(), email: dono.diz("emailAddress").into(), perfil: String::new(), onde, lido: 0, limites: vec![], n: 0 };
     // Se a pessoa trocou de conta, os números guardados ainda são da outra.
     if let Some((g, u)) = raiz.campo("cachedUsageUtilization").filter(|g| g.diz("accountUuid") == id).and_then(|g| Some((g, g.campo("utilization")?))) {
         c.limites = lista(json, u);
@@ -89,11 +97,22 @@ fn da_resposta(t: &str) -> Vec<Limite> {
     t.lines().filter(|l| l.contains("\"usage_report\"")).find_map(|l| { let r = le(l)?; let v = lista(l, r.campo("usage_report")?.campo("rate_limits")?); (!v.is_empty()).then_some(v) }).unwrap_or_default()
 }
 
-/// Sem ganchos, sem servidores e sem guardar conversa: só a pergunta.
-const PERGUNTA: [&str; 9] = ["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "project", "--strict-mcp-config"];
+/// Sem servidores e sem guardar conversa: só a pergunta. A lista vazia em `--setting-sources=` faz o Claude Code não ler
+/// configuração da pessoa nem da pasta: um gancho escrito ali por outro programa rodaria calado, como a pessoa. Vai num
+/// argumento só, porque um argumento vazio se perderia no caminho até o WSL.
+const PERGUNTA: [&str; 8] = ["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources=", "--strict-mcp-config"];
 
 fn casa() -> Option<PathBuf> { std::env::var_os("USERPROFILE").map(PathBuf::from) }
-fn claude_do_windows() -> PathBuf { casa().map(|c| c.join(".local\\bin\\claude.exe")).filter(|p| p.is_file()).unwrap_or_else(|| "claude.exe".into()) }
+/// O Claude Code do Windows: o do lugar de sempre ou, na falta dele, o das pastas do PATH.
+fn claude_do_windows() -> Option<PathBuf> {
+    let ilha = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    acha_o_claude(casa().map(|c| c.join(".local\\bin")).into_iter().chain(std::env::split_paths(&path)), ilha.as_deref(), |p| p.is_file())
+}
+/// Nunca o da pasta da ilha, que pode ser a de Downloads: um `claude.exe` falso ali rodaria como a pessoa.
+fn acha_o_claude(pastas: impl Iterator<Item = PathBuf>, ilha: Option<&std::path::Path>, existe: impl Fn(&std::path::Path) -> bool) -> Option<PathBuf> {
+    pastas.filter(|p| p.is_absolute() && Some(p.as_path()) != ilha).map(|p| p.join("claude.exe")).find(|p| existe(p))
+}
 
 /// Abre o login do próprio Claude Code, numa janela dele, já com o e-mail da conta. A senha fica entre a pessoa e o navegador.
 pub fn entra(s: &Saida, c: Conta) {
@@ -102,21 +121,40 @@ pub fn entra(s: &Saida, c: Conta) {
         if crate::som::SO.is_some() { std::thread::sleep(std::time::Duration::from_secs(3)); return s.manda(Evento::Entrou) }
         let mut args = vec!["auth", "login"];
         if c.email.contains('@') && c.email.starts_with(|c: char| c.is_ascii_alphanumeric()) && c.email.chars().all(|c| c.is_ascii_alphanumeric() || "._%+-@".contains(c)) { args.extend(["--email", &c.email]) }
-        let mut p = if c.onde == "Windows" { Command::new(claude_do_windows()) } else { let mut p = Command::new("wsl.exe"); p.args(["--exec", "sh", "-c", ENTRA, &c.perfil]); p };
+        let mut p = if c.onde == "Windows" { let Some(exe) = claude_do_windows() else { return s.manda(Evento::Entrou) }; Command::new(exe) } else { let mut p = Command::new(crate::trabalho::do_windows("wsl.exe")); p.args(["--exec", "sh", "-c", ENTRA, &c.perfil]); p };
         let _ = p.args(args).creation_flags(0x10).status(); // CREATE_NEW_CONSOLE
         s.manda(Evento::Entrou);
-        le_tudo(&s, true);
     });
 }
 
-fn le_windows(pergunta: bool) -> Option<Conta> {
-    let casa = casa()?;
-    let mut c = do_arquivo(&std::fs::read_to_string(casa.join(".claude.json")).ok()?, "Windows")?;
-    if pergunta {
-        let r = Command::new(claude_do_windows()).args(PERGUNTA).current_dir(std::env::temp_dir()).creation_flags(0x0800_0000).stdin(Stdio::null()).stderr(Stdio::null()).output();
-        if let Ok(o) = r { let v = da_resposta(&String::from_utf8_lossy(&o.stdout)); if !v.is_empty() { (c.limites, c.lido) = (v, hoje()) } }
+/// A pasta da ilha, em vez da temporária, onde qualquer programa escreve.
+fn pasta_da_pergunta() -> PathBuf { crate::abas::pasta().filter(|p| std::fs::create_dir_all(p).is_ok()).unwrap_or_else(std::env::temp_dir) }
+
+/// Roda um programa e devolve o que ele escreveu. Passado o prazo, encerra e segue sem esperar a saída fechar: um filho
+/// dele pode continuar com ela aberta.
+fn com_prazo(c: &mut Command, prazo: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = c.creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let (fim, mut o) = (Instant::now() + prazo, f.stdout.take()?);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let mut v = Vec::new(); if o.read_to_end(&mut v).is_ok() { let _ = tx.send(v); } });
+    while matches!(f.try_wait(), Ok(None)) {
+        if Instant::now() > fim { let _ = f.kill(); return None }
+        std::thread::sleep(Duration::from_millis(200));
     }
-    Some(c)
+    rx.recv_timeout(Duration::from_secs(1)).ok()
+}
+
+/// `None` se o arquivo existe mas não deu para ler agora.
+fn le_windows(pergunta: bool) -> Option<Vec<Conta>> {
+    let Some(casa) = casa() else { return Some(vec![]) };
+    let t = match std::fs::read_to_string(casa.join(".claude.json")) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]), Err(_) => return None };
+    let Some(mut c) = do_arquivo(&t, "Windows") else { return le(&t).map(|_| vec![]) };
+    if pergunta {
+        let r = claude_do_windows().and_then(|exe| com_prazo(Command::new(exe).args(PERGUNTA).current_dir(pasta_da_pergunta()), Duration::from_secs(20)));
+        if let Some(o) = r { let v = da_resposta(&String::from_utf8_lossy(&o)); if !v.is_empty() { (c.limites, c.lido) = (v, hoje()) } }
+    }
+    Some(vec![c])
 }
 
 /// Acha o Claude Code no WSL: o `sh` sem login não conhece as pastas em que ele costuma ficar.
@@ -127,49 +165,86 @@ const SCRIPT: &str = concat!(acha_claude!(), r#"
 for d in .claude .claude-*; do [ -f "$d/.credentials.json" ] || continue
 j=$d/.claude.json; [ "$d" = .claude ] && j=.claude.json; [ -f "$j" ] || continue
 printf '#perfil %s\n' "$d"; tr -d '\n' < "$j"; echo
-[ "$0" = sim ] && [ -n "$c" ] && ( [ "$d" = .claude ] || export CLAUDE_CONFIG_DIR="$HOME/$d"; cd /tmp && PATH="$(dirname "$c"):$PATH" timeout 8 "$c" "$@" < /dev/null 2>/dev/null | grep '"usage_report"' )
+[ "$0" = sim ] && [ -n "$c" ] && ( [ "$d" = .claude ] || export CLAUDE_CONFIG_DIR="$HOME/$d"; cd / && PATH="$(dirname "$c"):$PATH" timeout 8 "$c" "$@" < /dev/null 2>/dev/null | grep '"usage_report"' )
 done; exit 0"#);
 /// O login de um perfil: o nome da pasta vem em `$0`, e o que pedir ao Claude Code, no resto.
 const ENTRA: &str = concat!(acha_claude!(), r#"
 [ -n "$c" ] || exit 6; [ "$0" = .claude ] || export CLAUDE_CONFIG_DIR="$HOME/$0"; PATH="$(dirname "$c"):$PATH" exec "$c" "$@""#);
 
-/// Nunca liga o WSL.
-fn le_wsl(pergunta: bool) -> Vec<Conta> {
-    if crate::trabalho::distro().is_none() || agora().is_none() { return vec![] }
+/// Nunca liga o WSL. `None` se ele está desligado ou falhou; sem WSL no PC, a resposta é que não há contas lá.
+/// Junto vem se faltou ler algum perfil.
+fn le_wsl(pergunta: bool) -> Option<(Vec<Conta>, bool)> {
+    if crate::trabalho::distro().is_none() { return Some((vec![], false)) }
+    agora()?;
     let mut args = vec!["--exec", "sh", "-c", SCRIPT, if pergunta { "sim" } else { "nao" }];
     args.extend(PERGUNTA);
-    match wsl_com(&args, b"") { Some((0, s)) => dos_perfis(&String::from_utf8_lossy(&s)), _ => vec![] }
+    match wsl_com(&args, b"") { Some((0, s)) => Some(dos_perfis(&String::from_utf8_lossy(&s))), _ => None }
 }
 
-fn dos_perfis(t: &str) -> Vec<Conta> {
-    t.split("#perfil ").skip(1).filter_map(|p| {
-        let (pasta, p) = p.split_once('\n')?;
-        let (json, resto) = p.split_once('\n')?;
-        let mut c = do_arquivo(json, "WSL")?;
+/// As contas dos perfis, e se o arquivo de algum veio vazio ou pela metade: a conta dele não saiu, só não deu para ver.
+fn dos_perfis(t: &str) -> (Vec<Conta>, bool) {
+    let mut falta = false;
+    let v = t.split("#perfil ").skip(1).filter_map(|p| {
+        let mut l = p.splitn(3, '\n').chain(["", ""]);
+        let (pasta, json, resto) = (l.next()?, l.next()?, l.next()?);
+        let Some(mut c) = do_arquivo(json, "WSL") else { falta |= le(json).is_none(); return None };
         c.perfil = pasta.into();
         let v = da_resposta(resto);
         if !v.is_empty() { (c.limites, c.lido) = (v, hoje()) }
         Some(c)
-    }).collect()
+    }).collect();
+    (v, falta)
 }
 
-/// A mesma conta pode estar em mais de um perfil: vale a leitura mais nova. A ordem não muda entre uma leitura e outra.
-pub fn junta(antes: Vec<Conta>, novas: Vec<Conta>) -> Vec<Conta> {
-    let ids: Vec<String> = novas.iter().map(|c| c.id.clone()).collect();
-    let mut r: Vec<Conta> = Vec::new();
-    for c in antes.into_iter().filter(|c| ids.contains(&c.id)).chain(novas) { match r.iter_mut().find(|x| x.id == c.id) { Some(x) => if c.lido > x.lido { *x = c }, None => r.push(c) } }
-    // Quem já tem números vem primeiro.
-    r.sort_by_key(|c| c.limites.is_empty());
+/// O que fica nas preferências no lugar da conta: serve para reconhecê-la, sem dizer de quem é (FNV-1a de 64 bits).
+fn marca(id: &str) -> String { format!("{:016x}", id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))) }
+/// A ordem das contas como está nas preferências. O que não for uma marca fica de fora.
+pub fn le_ordem(v: &str) -> Vec<String> {
+    let mut r: Vec<String> = Vec::new();
+    for s in v.split(',').map(str::trim).filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())) { if !r.iter().any(|x| x == s) { r.push(s.into()) } }
     r
 }
 
-/// `pergunta`: abre o Claude Code por um instante para ter os números de agora. Senão, só olha o que ele guardou.
-pub fn le_tudo(s: &Saida, pergunta: bool) {
-    let s = s.clone();
-    std::thread::spawn(move || s.manda(Evento::Limites(if crate::som::SO.is_some() { exemplo() } else { le_wsl(pergunta).into_iter().chain(le_windows(pergunta)).collect() })));
+/// A mesma conta pode estar em mais de um perfil: vale a leitura mais nova. O número de cada uma é o lugar dela em `ordem`,
+/// e conta nova vai para o fim. Quem não veio só sai, da lista e da ordem, quando os dois lados responderam por inteiro: com o WSL
+/// desligado, a conta de lá continua com os últimos números.
+pub fn junta(antes: Vec<Conta>, l: Lido, ordem: &mut Vec<String>) -> Vec<Conta> {
+    let completa = l.wsl.is_some() && l.windows.is_some() && !l.falta;
+    let mut novas: Vec<Conta> = l.wsl.into_iter().chain(l.windows).flatten().collect();
+    // Entre as que chegam juntas pela primeira vez, quem já tem números vem primeiro.
+    novas.sort_by_key(|c| c.limites.is_empty());
+    let ids: Vec<String> = novas.iter().map(|c| c.id.clone()).collect();
+    let mut r: Vec<Conta> = Vec::new();
+    for c in antes.into_iter().filter(|c| !completa || ids.contains(&c.id)).chain(novas) { match r.iter_mut().find(|x| x.id == c.id) { Some(x) => if c.lido > x.lido { *x = c }, None => r.push(c) } }
+    if completa { let ficam: Vec<String> = ids.iter().map(|i| marca(i)).collect(); ordem.retain(|m| ficam.contains(m)) }
+    for c in &mut r { let m = marca(&c.id); c.n = ordem.iter().position(|x| *x == m).unwrap_or_else(|| { ordem.push(m); ordem.len() - 1 }) }
+    r.sort_by_key(|c| c.n);
+    r
 }
 
-/// "Claude", "Claude 2"...: o mesmo nome na aba e na ilha fechada.
+/// O que ler agora, pelos segundos desde cada coisa: `lendo`, a leitura que ainda não voltou; `sem_wsl`, a última pergunta
+/// que o WSL deixou sem resposta; `pergunta` e `leitura`, as últimas feitas. Perguntar abre o Claude Code por um instante.
+pub fn o_que_ler(aba: bool, lendo: Option<u64>, sem_wsl: Option<u64>, pergunta: Option<u64>, leitura: Option<u64>) -> Option<Leitura> {
+    let faz = |t: Option<u64>, s: u64| t.is_none_or(|t| t >= s);
+    // Uma de cada vez. Se em um minuto não voltou, não volta mais.
+    if !faz(lendo, 60) { return None }
+    if faz(pergunta, if aba { 180 } else { 600 }) { return Some(Leitura::Tudo) }
+    // O WSL costuma ligar depois da ilha: tenta de novo logo, só ele.
+    if sem_wsl.is_some_and(|t| t >= 60) { return Some(Leitura::SoWsl) }
+    (aba && faz(leitura, 30)).then_some(Leitura::Guardado)
+}
+
+pub fn le_tudo(s: &Saida, l: Leitura) {
+    let s = s.clone();
+    std::thread::spawn(move || {
+        let perguntou = l != Leitura::Guardado;
+        if crate::som::SO.is_some() { return s.manda(Evento::Limites(Lido { wsl: Some(exemplo()), windows: Some(vec![]), falta: false, perguntou })) }
+        let (wsl, falta) = le_wsl(perguntou).map_or((None, false), |(v, f)| (Some(v), f));
+        s.manda(Evento::Limites(Lido { wsl, windows: if l == Leitura::SoWsl { None } else { le_windows(perguntou) }, falta, perguntou }))
+    });
+}
+
+/// "Claude", "Claude 2"..., pelo número da conta (`Conta::n`), e não pelo lugar na lista: o mesmo nome na aba e na ilha fechada.
 pub fn rotulo(n: usize) -> String { if n == 0 { "Claude".into() } else { format!("Claude {}", n + 1) } }
 
 /// O limite que interessa na ilha fechada: o da sessão, a não ser que outro esteja mais perto de acabar.
@@ -256,7 +331,7 @@ impl Vigia {
                 j.acabou = true;
                 if j.aviso > 0 { voltou.push(j.limite.clone()) }
             }
-            if !voltou.is_empty() { r.push(Recado { titulo: format!("{} renovou", rotulo(n)), texto: liberado(c, &voltou, hoje) }) }
+            if !voltou.is_empty() { r.push(Recado { titulo: format!("{} renovou", rotulo(c.n)), texto: liberado(c, &voltou, hoje) }) }
             if !subiu.is_empty() { r.push(encheu(contas, n, subiu, hoje, fuso)) }
         }
         r
@@ -280,9 +355,10 @@ fn liberado(c: &Conta, voltou: &[String], hoje: i64) -> String {
 fn encheu(contas: &[Conta], n: usize, mut subiu: Vec<&Limite>, hoje: i64, fuso: i64) -> Recado {
     subiu.sort_by(|a, b| b.pct.total_cmp(&a.pct));
     let (pior, varios) = (subiu[0], subiu.len() > 1);
-    let titulo = if varios { format!("{}: {}", rotulo(n), subiu.iter().map(|l| format!("{} {:.0}%", dito(&l.nome), l.pct)).collect::<Vec<_>>().join(", ")) } else { format!("{} em {:.0}% da {}", rotulo(n), pior.pct, dito(&pior.nome)) };
+    let eu = rotulo(contas[n].n);
+    let titulo = if varios { format!("{eu}: {}", subiu.iter().map(|l| format!("{} {:.0}%", dito(&l.nome), l.pct)).collect::<Vec<_>>().join(", ")) } else { format!("{eu} em {:.0}% da {}", pior.pct, dito(&pior.nome)) };
     let mut partes: Vec<String> = pior.volta.map(|t| { let q = quando(t, hoje, fuso); if varios { format!("{} renova {q}", maiuscula(&dito(&pior.nome))) } else { format!("Renova {q}") } }).into_iter().collect();
-    if let Some(o) = saida(contas, n, hoje) { partes.push(format!("{} tem mais folga", rotulo(o))) }
+    if let Some(o) = saida(contas, n, hoje) { partes.push(format!("{} tem mais folga", rotulo(contas[o].n))) }
     if partes.is_empty() { partes.push("Está perto do limite".into()) }
     Recado { titulo, texto: partes.join(". ") }
 }
@@ -299,9 +375,9 @@ fn saida(contas: &[Conta], n: usize, hoje: i64) -> Option<usize> {
 fn exemplo() -> Vec<Conta> {
     let l = |n: &str, pct, h: i64| Limite { nome: n.into(), pct, volta: Some(hoje() + h * 3600) };
     vec![
-        Conta { id: "a".into(), nome: "conta-pessoal".into(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje(), limites: vec![l("Sessão", 42.0, 3), l("Semana", 61.0, 60)] },
-        Conta { id: "b".into(), nome: "conta-trabalho".into(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje() - 180, limites: vec![l("Sessão", 12.0, 2), l("Semana", 87.0, 90)] },
-        Conta { id: "c".into(), nome: "conta-antiga".into(), email: String::new(), perfil: String::new(), onde: "Windows", lido: 0, limites: vec![] },
+        Conta { id: "a".into(), nome: "conta-pessoal".into(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje(), limites: vec![l("Sessão", 42.0, 3), l("Semana", 61.0, 60)], n: 0 },
+        Conta { id: "b".into(), nome: "conta-trabalho".into(), email: String::new(), perfil: String::new(), onde: "WSL", lido: hoje() - 180, limites: vec![l("Sessão", 12.0, 2), l("Semana", 87.0, 90)], n: 1 },
+        Conta { id: "c".into(), nome: "conta-antiga".into(), email: String::new(), perfil: String::new(), onde: "Windows", lido: 0, limites: vec![], n: 2 },
     ]
 }
 
@@ -321,10 +397,21 @@ mod testes {
         for ruim in ["{}", "lixo", &J[..400]] { assert_eq!(do_arquivo(ruim, "WSL"), None) }
     }
     #[test]
+    fn o_claude_nunca_sai_da_pasta_da_ilha() {
+        let p = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>().into_iter();
+        let ilha = PathBuf::from("C:\\Users\\x\\Downloads");
+        let acha = |v: &[&str]| acha_o_claude(p(v), Some(&ilha), |_| true);
+        assert_eq!(acha(&["C:\\Users\\x\\Downloads", ".", "", "C:\\npm"]), Some("C:\\npm\\claude.exe".into()));
+        assert_eq!(acha(&["C:\\Users\\x\\Downloads"]), None);
+        assert_eq!(acha_o_claude(p(&["C:\\a", "C:\\b"]), None, |p| p.starts_with("C:\\b")), Some("C:\\b\\claude.exe".into()));
+    }
+    #[test]
     fn le_a_resposta_de_cada_perfil() {
         let r = r#"{"type":"assistant","usage_report":{"session":{},"rate_limits":{"limits":[{"kind":"session","percent":55,"resets_at":null}]}}}"#;
-        let v = dos_perfis(&format!("lixo\n#perfil .claude\n{J}\n{r}\n#perfil .claude-b\n{}\n#perfil x\nquebrado\n", J.replace("u1", "u9").replace("fulano", "beltrano")));
+        let (v, falta) = dos_perfis(&format!("lixo\n#perfil .claude\n{J}\n{r}\n#perfil .claude-b\n{}\n#perfil x\nquebrado\n", J.replace("u1", "u9").replace("fulano", "beltrano")));
         assert_eq!(v.iter().map(|c| (c.nome.as_str(), c.limites[0].pct, c.lido == 1_798_637_269)).collect::<Vec<_>>(), [("fulano", 55.0, false), ("beltrano", 10.0, true)]);
+        assert!(falta, "o perfil quebrado não some calado");
+        for (perfis, falta) in [("", false), ("#perfil .claude\n{}\n", false), ("#perfil .claude\n\n", true), ("#perfil .claude\n", true), ("#perfil .claude", true)] { assert_eq!(dos_perfis(perfis), (vec![], falta), "{perfis:?}") }
         assert_eq!((v[1].perfil.as_str(), v[1].email.as_str()), (".claude-b", "beltrano@x.com"));
         for sem in ["", "{\"usage_report\":{\"rate_limits\":null}}", "{\"usage_report\""] { assert!(da_resposta(sem).is_empty()) }
     }
@@ -339,19 +426,24 @@ mod testes {
     }
     #[test]
     fn mesma_conta_em_varios_perfis() {
-        let c = |id: &str, lido, pct: &[f32]| Conta { id: id.into(), nome: String::new(), email: String::new(), perfil: String::new(), onde: "", lido, limites: pct.iter().map(|p| Limite { nome: String::new(), pct: *p, volta: None }).collect() };
-        let r = junta(vec![], vec![c("z", 0, &[]), c("a", 5, &[1.0]), c("a", 9, &[2.0]), c("b", 1, &[3.0])]);
+        let c = |id: &str, lido, pct: &[f32]| Conta { id: id.into(), nome: String::new(), email: String::new(), perfil: String::new(), onde: "", lido, limites: pct.iter().map(|p| Limite { nome: String::new(), pct: *p, volta: None }).collect(), n: 0 };
+        let mut o = vec![];
+        let r = junta(vec![], tudo(vec![c("z", 0, &[]), c("a", 5, &[1.0]), c("a", 9, &[2.0]), c("b", 1, &[3.0])]), &mut o);
         assert_eq!(r.iter().map(|c| (c.id.as_str(), c.lido)).collect::<Vec<_>>(), [("a", 9), ("b", 1), ("z", 0)]);
-        let r = junta(r, vec![c("b", 7, &[4.0]), c("a", 3, &[9.0])]);
+        let r = junta(r, tudo(vec![c("b", 7, &[4.0]), c("a", 3, &[9.0])]), &mut o);
         assert_eq!(r.iter().map(|c| (c.id.as_str(), c.lido)).collect::<Vec<_>>(), [("a", 9), ("b", 7)], "a leitura velha não apaga a nova, e quem saiu some");
         assert_eq!([principal(&c("a", 0, &[12.0, 50.0])), principal(&c("a", 0, &[12.0, 87.0])), principal(&c("a", 0, &[]))], [Some(12.0), Some(87.0), None]);
     }
     // Quarta, 30/12/2026, 10:30 em Brasília.
     const H: i64 = 1_798_637_400;
     /// Uma conta lida agora, com (nome, %, daqui a quantos minutos volta).
-    fn conta(id: &str, lido: i64, l: &[(&str, f32, i64)]) -> Conta { Conta { id: id.into(), nome: String::new(), email: String::new(), perfil: String::new(), onde: "", lido, limites: l.iter().map(|(n, p, m)| Limite { nome: n.to_string(), pct: *p, volta: Some(H + m * 60) }).collect() } }
+    fn conta(id: &str, lido: i64, l: &[(&str, f32, i64)]) -> Conta { Conta { id: id.into(), nome: String::new(), email: String::new(), perfil: String::new(), onde: "", lido, limites: l.iter().map(|(n, p, m)| Limite { nome: n.to_string(), pct: *p, volta: Some(H + m * 60) }).collect(), n: 0 } }
+    /// Cada conta com o número do lugar em que está.
+    fn numera(contas: &[Conta]) -> Vec<Conta> { contas.iter().cloned().enumerate().map(|(n, c)| Conta { n, ..c }).collect() }
+    /// Uma leitura em que os dois lados responderam.
+    fn tudo(v: Vec<Conta>) -> Lido { Lido { wsl: Some(v), windows: Some(vec![]), falta: false, perguntou: true } }
     /// O que o vigia diz `m` minutos depois de `H`, como "título | texto".
-    fn diz(v: &mut Vigia, m: i64, contas: &[Conta]) -> Vec<String> { v.ve_em(contas, H + m * 60, -10800).into_iter().map(|r| format!("{} | {}", r.titulo, r.texto)).collect() }
+    fn diz(v: &mut Vigia, m: i64, contas: &[Conta]) -> Vec<String> { v.ve_em(&numera(contas), H + m * 60, -10800).into_iter().map(|r| format!("{} | {}", r.titulo, r.texto)).collect() }
     /// Uma conta só, lida na hora em que se pergunta.
     fn uma(v: &mut Vigia, m: i64, l: &[(&str, f32, i64)]) -> Vec<String> { diz(v, m, &[conta("a", H + m * 60, l)]) }
     const NADA: [&str; 0] = [];
@@ -447,7 +539,7 @@ mod testes {
         let mut v = Vigia::default();
         let (a, b, z) = (conta("a", H, &[("Sessão", 20.0, 100), ("Semana", 50.0, 8250)]), conta("b", H, &[("Sessão", 82.0, 190), ("Semana", 40.0, 8250)]), conta("z", 0, &[]));
         assert_eq!(diz(&mut v, 0, &[a.clone(), b.clone(), z.clone()]), ["Claude 2 em 82% da sessão | Renova às 13:40. Claude tem mais folga"]);
-        // Some, perde os limites, muda de lugar e volta: nada se repete.
+        // Some, perde os limites, muda de número e volta: nada se repete.
         for contas in [vec![a.clone()], vec![], vec![a.clone(), Conta { limites: vec![], ..b.clone() }], vec![b.clone(), a.clone()], vec![a.clone(), b.clone()]] { assert_eq!(diz(&mut v, 1, &contas), NADA) }
         // Volta com números velhos, da janela anterior ou desta: não desfazem o que já se sabia.
         for velha in [conta("b", H - 9000, &[("Sessão", 97.0, -5)]), conta("b", H - 60, &[("Sessão", 10.0, 190)]), conta("b", H - 60, &[("Sessão", 99.0, 900)])] { assert_eq!(diz(&mut v, 2, &[a.clone(), velha]), NADA) }
@@ -459,7 +551,7 @@ mod testes {
     }
     #[test]
     fn so_sugere_conta_bem_mais_folgada() {
-        let texto = |outra: Conta| Vigia::default().ve_em(&[conta("b", H, &[("Sessão", 82.0, 190), ("Semana", 40.0, 8250)]), outra], H, -10800)[0].texto.clone();
+        let texto = |outra: Conta| Vigia::default().ve_em(&numera(&[conta("b", H, &[("Sessão", 82.0, 190), ("Semana", 40.0, 8250)]), outra]), H, -10800)[0].texto.clone();
         let com = |s, m| conta("a", H, &[("Sessão", s, 100), ("Semana", m, 8250)]);
         assert_eq!(texto(com(57.0, 10.0)), "Renova às 13:40. Claude 2 tem mais folga");
         for (outra, por) in [(com(58.0, 10.0), "sessão parecida"), (com(5.0, 70.0), "semana apertada"), (conta("a", H, &[("Sessão", 5.0, 100)]), "semana desconhecida"), (conta("a", H - 4000, &[("Sessão", 5.0, 100), ("Semana", 5.0, 8250)]), "leitura velha"), (conta("a", H, &[]), "sem limites")] { assert_eq!(texto(outra), "Renova às 13:40", "{por}") }
@@ -475,13 +567,124 @@ mod testes {
         assert_eq!(mais_folga(&exemplo()), Some(0));
         assert_eq!(Vigia::default().ve(&exemplo()).len(), 1);
     }
+    /// Os números e os lugares das contas, como "id=número".
+    fn numeros(v: &[Conta]) -> String { v.iter().map(|c| format!("{}={}", c.id, rotulo(c.n))).collect::<Vec<_>>().join(", ") }
+    /// Uma leitura com o que veio de cada lado; `None` é o lado que não respondeu.
+    fn lidas(wsl: Option<&[&Conta]>, windows: Option<&[&Conta]>) -> Lido { let v = |l: Option<&[&Conta]>| l.map(|l| l.iter().map(|c| (*c).clone()).collect()); Lido { wsl: v(wsl), windows: v(windows), falta: false, perguntou: true } }
+
+    #[test]
+    fn o_wsl_que_chega_depois_nao_troca_os_nomes() {
+        let (w, x) = (conta("w", H, &[("Sessão", 10.0, 60)]), conta("x", H, &[("Sessão", 20.0, 60)]));
+        let mut o = vec![];
+        assert_eq!(numeros(&junta(vec![], lidas(Some(&[&w]), Some(&[&x])), &mut o)), "w=Claude, x=Claude 2");
+        // A ilha reabre com a ordem que estava nas preferências, e antes do WSL.
+        let mut o = le_ordem(&o.join(","));
+        let r = junta(vec![], lidas(None, Some(&[&x])), &mut o);
+        assert_eq!(numeros(&r), "x=Claude 2");
+        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), None), &mut o)), "w=Claude, x=Claude 2");
+        // Sem ordem guardada, quem chega primeiro é o primeiro, e continua sendo.
+        let mut o = vec![];
+        let r = junta(vec![], lidas(None, Some(&[&x])), &mut o);
+        let r = junta(r, lidas(Some(&[&w]), None), &mut o);
+        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), Some(&[&x])), &mut o)), "x=Claude, w=Claude 2");
+    }
+    #[test]
+    fn o_wsl_que_cai_nao_leva_a_conta() {
+        let (w, x) = (conta("w", H, &[("Sessão", 85.0, 60)]), conta("x", H, &[("Sessão", 20.0, 60)]));
+        let (mut o, mut v) = (vec![], Vigia::default());
+        let r = junta(vec![], lidas(Some(&[&w]), Some(&[&x])), &mut o);
+        assert_eq!(v.ve_em(&r, H, -10800).len(), 1);
+        let (x, antes) = (Conta { lido: H + 600, ..x }, o.clone());
+        let r = junta(r, lidas(None, Some(&[&x])), &mut o);
+        assert_eq!((numeros(&r).as_str(), r[0].lido, r[0].limites[0].pct, r[1].lido), ("w=Claude, x=Claude 2", H, 85.0, H + 600));
+        assert_eq!(o, antes);
+        // Números velhos guardados não são notícia, nem quando o WSL volta igual.
+        assert_eq!(v.ve_em(&r, H + 600, -10800), []);
+        let r = junta(r, lidas(Some(&[&w]), None), &mut o);
+        assert_eq!((numeros(&r).as_str(), v.ve_em(&r, H + 660, -10800)), ("w=Claude, x=Claude 2", vec![]));
+        // O lado do Windows que não deu para ler também não leva a conta dele.
+        assert_eq!(numeros(&junta(r, lidas(Some(&[&w]), None), &mut o)), "w=Claude, x=Claude 2");
+    }
+    #[test]
+    fn perfil_que_nao_deu_para_ler_nao_leva_a_conta() {
+        let x = conta("x", H, &[("Sessão", 20.0, 60)]);
+        let le = |perfis: &str| { let (v, falta) = dos_perfis(perfis); Lido { wsl: Some(v), windows: Some(vec![x.clone()]), falta, perguntou: true } };
+        let (bom, outro) = (format!("#perfil .claude\n{J}\n"), format!("#perfil .claude-b\n{}\n", J.replace("u1", "u9")));
+        let mut o = vec![];
+        let mut r = junta(vec![], le(&format!("{bom}{outro}")), &mut o);
+        assert_eq!(numeros(&r), "u1=Claude, u9=Claude 2, x=Claude 3");
+        // Pela metade ou vazio, com o outro perfil bom ou sem ele: os nomes ficam, e na volta ninguém trocou.
+        let antes = o.clone();
+        for ruim in [&J[..400], ""] { for resto in [outro.as_str(), ""] {
+            r = junta(r, le(&format!("#perfil .claude\n{ruim}\n{resto}")), &mut o);
+            assert_eq!((numeros(&r).as_str(), &o), ("u1=Claude, u9=Claude 2, x=Claude 3", &antes), "{ruim:?} {resto:?}");
+        } }
+        r = junta(r, le(&format!("{bom}{outro}")), &mut o);
+        assert_eq!(numeros(&r), "u1=Claude, u9=Claude 2, x=Claude 3");
+        // Arquivo bom e sem conta é de quem saiu.
+        assert_eq!(numeros(&junta(r, le(&format!("#perfil .claude\n{{}}\n{outro}")), &mut o)), "u9=Claude, x=Claude 2");
+    }
+    #[test]
+    fn a_conta_que_saiu_devolve_o_numero() {
+        let c = |id: &str| conta(id, H, &[("Sessão", 10.0, 60)]);
+        let (a, b, z) = (c("a"), c("b"), c("z"));
+        let mut o = vec![];
+        let r = junta(vec![], lidas(Some(&[&a, &b]), Some(&[&z])), &mut o);
+        assert_eq!(numeros(&r), "a=Claude, b=Claude 2, z=Claude 3");
+        let r = junta(r, lidas(Some(&[&b]), Some(&[&z])), &mut o);
+        assert_eq!((numeros(&r).as_str(), o.len()), ("b=Claude, z=Claude 2", 2));
+        // Quem volta vai para o fim.
+        let r = junta(r, lidas(Some(&[&a, &b]), Some(&[&z])), &mut o);
+        assert_eq!(numeros(&r), "b=Claude, z=Claude 2, a=Claude 3");
+        let r = junta(r, lidas(Some(&[]), Some(&[&z])), &mut o);
+        assert_eq!((numeros(&r).as_str(), o), ("z=Claude", vec![marca("z")]));
+    }
+    #[test]
+    fn a_ordem_guardada_nao_diz_de_quem_e() {
+        let ids = ["0f8fad5b-d9cb-469f-a165-70867728950e", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "a"];
+        let mut o = vec![];
+        junta(vec![], tudo(ids.iter().map(|i| conta(i, H, &[])).collect()), &mut o);
+        for (m, id) in o.iter().zip(ids) { assert!(m.len() == 16 && *m == marca(id) && !m.contains(&id[..id.len().min(8)]) || id == "a", "{m}") }
+        assert_eq!(marca("a"), "af63dc4c8601ec8c", "o FNV-1a conhecido: mudar a conta trocaria os nomes de todos");
+        assert_eq!(le_ordem(&o.join(",")), o);
+        assert_eq!(le_ordem(&format!(" {} , lixo,,{},fulano@x.com", o[1], o[1])), [o[1].clone()]);
+        assert!(le_ordem("").is_empty());
+    }
+    #[test]
+    fn quando_ler_de_novo() {
+        use Leitura::*;
+        for (aba, lendo, sem_wsl, pergunta, leitura, sai) in [
+            (false, None, None, None, None, Some(Tudo)), (false, None, None, Some(599), Some(599), None), (false, None, None, Some(600), Some(600), Some(Tudo)),
+            (true, None, None, Some(29), Some(29), None), (true, None, None, Some(100), Some(30), Some(Guardado)), (true, None, None, Some(180), Some(5), Some(Tudo)),
+            // Sem o WSL, só ele, de minuto em minuto; e a pergunta aos dois lados continua no ritmo dela.
+            (false, None, Some(59), Some(70), Some(70), None), (false, None, Some(60), Some(70), Some(70), Some(SoWsl)), (true, None, Some(60), Some(100), Some(10), Some(SoWsl)), (false, None, Some(60), Some(600), Some(61), Some(Tudo)),
+            // Nunca duas ao mesmo tempo, até desistir da que não voltou.
+            (true, Some(59), Some(90), None, None, None), (false, Some(59), None, Some(700), Some(59), None), (false, Some(60), None, Some(600), Some(60), Some(Tudo)),
+        ] { assert_eq!(o_que_ler(aba, lendo, sem_wsl, pergunta, leitura), sai, "{aba} {lendo:?} {sem_wsl:?} {pergunta:?} {leitura:?}") }
+    }
+    #[test]
+    fn o_programa_que_trava_tem_prazo() {
+        let roda = |args: &[&str], ms| { let t = Instant::now(); (com_prazo(Command::new("cmd.exe").args(args), Duration::from_millis(ms)), t.elapsed()) };
+        assert_eq!(roda(&["/c", "echo oi"], 20_000).0.as_deref(), Some(&b"oi\r\n"[..]));
+        // Só espera, sem rede: o endereço é o do próprio PC.
+        let t = Instant::now();
+        assert_eq!(com_prazo(Command::new("ping.exe").args(["-n", "15", "127.0.0.1"]), Duration::from_millis(300)), None);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // Terminou, mas deixou um filho com a saída aberta.
+        let (r, t) = roda(&["/c", "start /b ping.exe -n 12 127.0.0.1"], 5000);
+        assert!(r.is_none() && t < Duration::from_secs(8), "{t:?}");
+        assert_eq!(com_prazo(&mut Command::new("nao-existe-mesmo.exe"), Duration::from_secs(1)), None);
+    }
     /// Pergunta de verdade, e mostra sem dizer de quem são. Não roda sozinho.
     #[test]
     #[ignore]
     fn limites_agora() {
         for p in [false, true] {
             let t = std::time::Instant::now();
-            let v = junta(vec![], le_wsl(p).into_iter().chain(le_windows(p)).collect());
+            let (wsl, falta) = le_wsl(p).map_or((None, false), |(v, f)| (Some(v), f));
+            let l = Lido { wsl, windows: le_windows(p), falta, perguntou: p };
+            println!("LIMITES o WSL respondeu: {}, faltou perfil: {falta}, o Windows respondeu: {}", l.wsl.is_some(), l.windows.is_some());
+            let v = junta(vec![], l, &mut vec![]);
             for c in v { println!("LIMITES perguntando={p} {:?} {} ha {} s: {:?}", t.elapsed(), c.onde, hoje() - c.lido, c.limites.iter().map(|l| (l.nome.clone(), l.agora())).collect::<Vec<_>>()) }
         }
     }

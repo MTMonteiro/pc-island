@@ -3,27 +3,31 @@ use crate::processos::caminho;
 use windows::core::*;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Registry::*;
-use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_NOT_PRESENT, QUNS_RUNNING_D3D_FULL_SCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
 
 /// Pastas em que as lojas instalam os jogos.
 const PASTAS: [&str; 7] = ["\\riot games\\", "\\steamapps\\common\\", "\\epic games\\", "\\ea games\\", "\\ubisoft game launcher\\games\\", "\\xboxgames\\", "\\gog games\\"];
 /// O que mora nelas mas não é o jogo: as lojas, os clientes e as ferramentas.
 const NAO: [&str; 10] = ["\\riot client\\", "leagueclient", "riotclient", "\\epic games\\launcher\\", "launcher.exe", "crash", "\\wallpaper_engine\\", "\\steamvr\\", "setup.exe", "\\directxredist\\"];
 
+/// `titulo` só é lido no app do Claude, onde diz qual sessão está aberta, e com os avisos dele ligados; senão, fica vazio.
 #[derive(Default)]
-pub struct Frente { pid: u32, pub exe: String, pub jogo: bool }
+pub struct Frente { pid: u32, pub exe: String, pub jogo: bool, pub titulo: String }
 
 impl Frente {
-    /// Olha a janela em uso; só consulta o caminho quando ela muda.
-    pub fn olha(&mut self) {
+    /// Olha a janela em uso; só consulta o caminho quando ela muda. O título muda sem a janela mudar: se `titulo`, é lido sempre.
+    pub fn olha(&mut self, titulo: bool) {
         unsafe {
             let mut pid = 0;
-            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+            let h = GetForegroundWindow();
+            GetWindowThreadProcessId(h, Some(&mut pid));
             if pid != self.pid || pid == 0 {
                 let c = if pid == 0 { String::new() } else { caminho(pid).unwrap_or_default().to_lowercase() };
-                *self = Frente { pid, exe: nome(&c), jogo: eh_jogo(&c) || !c.is_empty() && !exclui(&c) && conhecido(&c) };
+                *self = Frente { pid, exe: nome(&c), jogo: eh_jogo(&c) || !c.is_empty() && !exclui(&c) && conhecido(&c), titulo: String::new() };
             }
+            self.titulo = if titulo && self.exe == "claude.exe" { let mut b = [0u16; 512]; let n = GetWindowTextW(h, &mut b) as usize; String::from_utf16_lossy(&b[..n]) } else { String::new() };
             // Tela cheia exclusiva é sempre um jogo, venha de onde vier.
             if !self.jogo && SHQueryUserNotificationState() == Ok(QUNS_RUNNING_D3D_FULL_SCREEN) { self.jogo = true }
         }
@@ -40,6 +44,15 @@ pub fn exe_da_janela(h: HWND) -> String {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
     caminho(pid).map_or(String::new(), |c| nome(&c.to_lowercase()))
+}
+
+/// O PC está bloqueado, na tela da senha ou com a proteção de tela? A tela de bloqueio é um programa como outro qualquer. A
+/// da senha fica em outra área de trabalho, que o Windows não deixa os programas abrirem.
+pub fn ninguem() -> bool {
+    unsafe {
+        let da_pessoa = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).map(|d| CloseDesktop(d)).is_ok();
+        !da_pessoa || SHQueryUserNotificationState() == Ok(QUNS_NOT_PRESENT) || exe_da_janela(GetForegroundWindow()) == "lockapp.exe"
+    }
 }
 
 /// Jogos que o próprio Windows reconheceu, para a barra de jogos dele.
@@ -73,5 +86,5 @@ mod testes {
     /// Mostra o que está na frente agora. Só lê.
     #[test]
     #[ignore]
-    fn frente_agora() { let mut f = Frente::default(); f.olha(); println!("FRENTE {} jogo={}", f.exe, f.jogo) }
+    fn frente_agora() { let mut f = Frente::default(); f.olha(true); println!("FRENTE {} jogo={} ninguem={}", f.exe, f.jogo, ninguem()) }
 }

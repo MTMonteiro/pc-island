@@ -1,3 +1,5 @@
 # Embute o runtime do Visual C++: o executável roda em um Windows sem nada instalado.
+# DEPENDENTLOADFLAG: as bibliotecas do Windows vêm só da pasta dele. Sem isso, uma `version.dll` falsa ao lado do executável,
+# na pasta Downloads por exemplo, entraria no lugar da verdadeira.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

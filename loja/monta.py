@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Monta o pacote para a Chrome Web Store: a extensão, com ícones e sem o campo "key", que é só para a versão instalada à mão."""
 import json, pathlib, zipfile
-VERSAO = "1.5.1"
+VERSAO = "1.6"
 
 aqui = pathlib.Path(__file__).parent
 ext = aqui.parent / "app" / "extensao"

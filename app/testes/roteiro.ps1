@@ -1,6 +1,6 @@
 # Abre a ilha, envia cliques só para a janela dela (sem mexer no mouse) e captura a área dela.
 # Se já houver uma ilha aberta, usa ela; "f" no fim fecha.
-# Passos: "d x y" clique direito, "c x y" clique, "w ms" espera, "s nome" captura, "g x1 y x2" arrasta um controle,
+# Passos: "d x y" clique direito, "c x y" clique, "cc x y" clique duplo, "w ms" espera, "s nome" captura, "g x1 y x2" arrasta um controle,
 # "a x y X Y" arrasta a ilha do ponto x,y dela até X,Y da tela, "m x y" passa o mouse, "b x y" aperta sem soltar, "k texto" digita, "x 1" aciona um atalho, "y 116" aperta uma tecla, "p nome" mostra onde ela está.
 param([string]$Exe, [string]$Passos, [string]$Pasta, [string]$Dados = "$env:TEMP\pc-island-teste", [string]$Arg = "--fixa",
   # Uma ilha compilada com PC_ISLAND_SOM_TESTE nunca aparece na tela: use -Classe PCIslandTeste, e as capturas vêm dela mesma.
@@ -26,6 +26,7 @@ foreach ($s in $Passos -split ';') { $a = $s.Trim() -split ' '
   switch ($a[0]) {
     'd' { Manda 0x205 $a[1] $a[2]; Start-Sleep -Milliseconds 450 }
     'c' { Manda 0x201 $a[1] $a[2] 1; Manda 0x202 $a[1] $a[2]; Start-Sleep -Milliseconds 450 }
+    'cc' { foreach ($k in 1,2) { Manda 0x201 $a[1] $a[2] 1; Manda 0x202 $a[1] $a[2]; Start-Sleep -Milliseconds 90 }; Start-Sleep -Milliseconds 300 }
     'g' { Manda 0x201 $a[1] $a[2] 1; foreach ($k in 1..12) { Start-Sleep -Milliseconds 20; Manda 0x200 ([int]$a[1]+([int]$a[3]-[int]$a[1])*$k/12) $a[2] 1 }; Manda 0x202 $a[3] $a[2]; Start-Sleep -Milliseconds 300 }
     'x' { [void][J]::PostMessage($h, 0x312, [IntPtr][int]$a[1], [IntPtr]0); Start-Sleep -Milliseconds 500 }
     'y' { [void][J]::PostMessage($h, 0x100, [IntPtr][int]$a[1], [IntPtr]0); Start-Sleep -Milliseconds 300 }

@@ -1,5 +1,6 @@
 //! Avisos do Claude Code: cada sessão conta, por um gancho, quando terminou ou quando espera por você.
 //! O gancho abre este mesmo programa com `--claude`; ele só repassa o recado para a ilha aberta e sai.
+use crate::jogo::Frente;
 use crate::json::{aspas, le, No, Valor};
 use crate::trabalho::{agora, wsl_com, Evento, Saida};
 use std::io::Read;
@@ -18,7 +19,22 @@ const ESQUECE: Duration = Duration::from_secs(12 * 3600);
 /// notícia, então o silêncio não prova nada: pouco tempo cortaria uma tarefa longa no meio. Mas a sessão morta sem o
 /// `SessionEnd` fica igual para sempre: 3 h cobrem quase toda tarefa e, no pior caso, custam 3 h de PC ligado, não a noite.
 const SEGURA: Duration = Duration::from_secs(3 * 3600);
+/// O Claude Code repete a mesma pergunta por outro gancho uns 6 s depois. Um pedido novo não chega antes de 12 s: são uns
+/// 4 s até a pergunta contar como vista, a recusa, o Claude pensar e mais os 6 s do aviso dele.
+const REPETE: Duration = Duration::from_secs(12);
+/// Por quanto tempo o app ainda pode trocar o nome de uma conversa que acabou de começar. Ele leva uns 5 s; com mais tempo
+/// que isto, o nome de outra conversa que a pessoa abrisse passaria por ser o desta.
+const BATISMO: Duration = Duration::from_secs(15);
+/// Até quando uma pergunta já vista segura o PC acordado: a recusa não avisa nada, e a sessão pode ter seguido trabalhando.
+const RECUSA: Duration = Duration::from_secs(30 * 60);
+/// O app só encerra, por falta de memória, conversas paradas há mais de um minuto. A que acaba logo depois de responder é um
+/// `claude -p` aberto dentro de outra conversa, que ninguém espera ver.
+const PARADA: Duration = Duration::from_secs(45);
+/// Como começam os pedidos que o Claude Code faz a si mesmo, quando um agente volta ou escreve, ou outra sessão escreve. A
+/// pessoa não está nela por isso. É o texto que o gancho recebe; o do histórico da conversa tem uma frase a mais na frente.
+const SOZINHO: [&str; 3] = ["<task-notification>", "<agent-message", "<cross-session-message"];
 pub const MAX: usize = 7;
+pub const SEM_JANELA: &str = "Não achei a janela desta sessão";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Estado { Trabalha, Espera, Fim, Erro }
@@ -30,11 +46,30 @@ impl Onde {
     fn exe(&self) -> &'static str { match self { Onde::App(_) => "claude.exe", Onde::Orca => "orca.exe", Onde::VsCode => "code.exe", Onde::Terminal => "windowsterminal.exe" } }
 }
 
-impl Sessao { pub fn na_frente(&self, exe: &str) -> bool { self.onde.exe() == exe } }
-pub struct Sessao { pub n: u32, id: String, pub nome: String, pub titulo: String, pub texto: String, pub estado: Estado, pub desde: Instant, visto: Instant, pub novo: bool, pub onde: Onde }
+/// `pedido` é a hora da última mensagem da pessoa; `pergunta` diz se a espera é por uma pergunta ou um plano, que avisam
+/// quando são respondidos (uma permissão não avisa); `sem_janela`, que o último clique não achou para onde ir. `nova` diz se
+/// é uma conversa que acabou de começar no app (`None` até alguém reparar), e `janela` é o nome que se viu nela.
+pub struct Sessao { pub n: u32, id: String, pub nome: String, pub titulo: String, pub texto: String, pub estado: Estado, pub desde: Instant, visto: Instant, pub novo: bool, pub onde: Onde, pedido: Option<Instant>, pergunta: bool, sem_janela: bool, nova: Option<bool>, janela: String }
+impl Sessao {
+    /// A segunda linha dela na aba Claude.
+    pub fn linha(&self) -> &str {
+        if self.sem_janela { return SEM_JANELA }
+        match self.estado { Estado::Trabalha => "Trabalhando", Estado::Fim if self.texto.is_empty() => "Terminou", _ => &self.texto }
+    }
+    /// A pessoa viu esta sessão, olhando para ela ou abrindo-a pelo aviso. Quem pediu permissão provavelmente a ganha ali, e
+    /// nada avisa: o trabalho recomeça a contar daqui. Pergunta e plano avisam quando são respondidos, então até lá ela
+    /// continua esperando.
+    fn viu(&mut self) {
+        self.novo = false;
+        if self.estado != Estado::Espera { return }
+        self.visto = Instant::now();
+        if !self.pergunta { (self.estado, self.texto) = (Estado::Trabalha, String::new()) }
+    }
+}
 
+/// `olhada` é a sessão nova que está à vista, e `na_frente` há quantas leituras.
 #[derive(Default)]
-pub struct Sessoes { pub v: Vec<Sessao>, conta: u32, na_frente: u32 }
+pub struct Sessoes { pub v: Vec<Sessao>, conta: u32, na_frente: u32, olhada: Option<u32> }
 
 #[derive(Debug, PartialEq, Default)]
 struct Recado { evento: String, id: String, pasta: String, entrada: String, app: String, orca: String, terminal: String, tipo: String, texto: String, titulo: String }
@@ -49,9 +84,10 @@ impl Recado {
     }
 }
 
+/// Uma linha sem os sinais do Markdown.
+fn limpa(l: &str) -> String { l.trim_start_matches(['#', '>', '-', '*', ' ', '\t']).trim().replace("**", "").replace('`', "") }
 /// O começo do texto, sem os sinais do Markdown. Um título ou um "Pronto." sozinhos dizem pouco: leva a linha seguinte.
 fn resumo(s: &str) -> String {
-    let limpa = |l: &str| l.trim_start_matches(['#', '>', '-', '*', ' ', '\t']).trim().replace("**", "").replace('`', "");
     let linhas = || s.lines().filter(|l| l.chars().any(char::is_alphanumeric));
     let mut v = linhas().filter(|l| !l.trim_start().starts_with('#')).map(limpa);
     let Some(mut r) = v.next() else { return linhas().next().map_or(String::new(), |l| corta(&limpa(l), 160)) };
@@ -59,6 +95,19 @@ fn resumo(s: &str) -> String {
     corta(&r, 160)
 }
 pub fn corta(s: &str, n: usize) -> String { if s.chars().count() <= n { s.into() } else { s.chars().take(n - 1).collect::<String>().trim_end().to_string() + "…" } }
+
+/// O título guardado é o desta janela ("<sessão> — Claude")? O guardado passou por `resumo`: perdeu os sinais e, se era
+/// longo, o fim. `Some(true)` é igual por inteiro; `Some(false)`, igual até onde foi cortado.
+fn bate(guardado: &str, janela: &str) -> Option<bool> {
+    let junta = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (g, j) = (junta(guardado), junta(&limpa(janela.strip_suffix(" — Claude").unwrap_or(janela))));
+    if g.is_empty() { return None }
+    if g == j { return Some(true) }
+    // O app corta o nome no título da janela em 80 letras.
+    if j.strip_suffix('…').is_some_and(|c| c.chars().count() > 70 && g.starts_with(c)) { return Some(false) }
+    // Reticências num título curto são da pessoa, não do corte.
+    g.strip_suffix('…').filter(|c| c.chars().count() > 100 && j.starts_with(c)).map(|_| false)
+}
 
 /// Tira de um gancho o que interessa. `None` se não muda nada na ilha.
 fn le_gancho(json: &str, args: &[String]) -> Option<Recado> {
@@ -73,10 +122,12 @@ fn le_gancho(json: &str, args: &[String]) -> Option<Recado> {
     match r.evento.as_str() {
         // Agentes ainda trabalhando: a sessão volta sozinha. Um servidor ligado em segundo plano não conta.
         "Stop" if n.campo("background_tasks").is_some_and(|t| t.lista().iter().any(|t| !matches!(t.diz("type"), "shell" | "monitor" | ""))) => r.evento = "Segue".into(),
+        "UserPromptSubmit" if SOZINHO.iter().any(|s| n.diz("prompt").trim_start().starts_with(s)) => r.evento = "Segue".into(),
         "StopFailure" => r.tipo = n.diz("error").into(),
         "Notification" => { r.tipo = n.diz("notification_type").into(); if !matches!(r.tipo.as_str(), "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog") { return None } }
         "PermissionRequest" => r.tipo = n.diz("tool_name").into(),
-        "Stop" | "UserPromptSubmit" | "SessionEnd" | "PostToolUse" => {}
+        "SessionEnd" => r.tipo = n.diz("reason").into(),
+        "Stop" | "UserPromptSubmit" | "PostToolUse" => {}
         _ => return None,
     }
     Some(r)
@@ -116,16 +167,30 @@ impl Sessoes {
         let Some(r) = Recado::volta(s) else { return Efeito::Nada };
         let agora = Instant::now();
         self.v.retain(|s| agora - s.visto < ESQUECE);
-        if r.evento == "SessionEnd" { let n = self.v.len(); self.v.retain(|s| s.id != r.id); return if n == self.v.len() { Efeito::Nada } else { Efeito::Muda } }
-        let onde = if !r.orca.is_empty() { Onde::Orca } else if !r.app.is_empty() { Onde::App(r.app) } else if r.entrada.contains("vscode") || r.terminal == "vscode" { Onde::VsCode } else { Onde::Terminal };
+        if r.evento == "SessionEnd" {
+            // Com pouca memória, o app do Claude encerra as conversas paradas que não estão na tela: justo as que têm um aviso
+            // que ninguém viu. Elas ficam, e o clique ainda as abre. Num terminal, ou com um /clear, quem fechou foi a pessoa.
+            let fica = |s: &Sessao| s.novo && s.estado != Estado::Espera && matches!(s.onde, Onde::App(_)) && r.tipo != "clear" && agora.saturating_duration_since(s.desde) >= PARADA;
+            let n = self.v.len();
+            self.v.retain(|s| s.id != r.id || fica(s));
+            return if n == self.v.len() { Efeito::Nada } else { Efeito::Muda };
+        }
+        // As conversas do Orca não trazem a variável do painel, só a entrada.
+        let onde = if !r.orca.is_empty() || r.entrada == "orca" { Onde::Orca } else if !r.app.is_empty() { Onde::App(r.app) } else if r.entrada.contains("vscode") || r.terminal == "vscode" { Onde::VsCode } else { Onde::Terminal };
         let i = self.v.iter().position(|s| s.id == r.id).unwrap_or_else(|| {
             self.conta += 1;
-            self.v.push(Sessao { n: self.conta, id: r.id.clone(), nome: String::new(), titulo: String::new(), texto: String::new(), estado: Estado::Trabalha, desde: agora, visto: agora, novo: false, onde: onde.clone() });
+            self.v.push(Sessao { n: self.conta, id: r.id.clone(), nome: String::new(), titulo: String::new(), texto: String::new(), estado: Estado::Trabalha, desde: agora, visto: agora, novo: false, onde: onde.clone(), pedido: None, pergunta: false, sem_janela: false, nova: Some(false), janela: String::new() });
             self.v.len() - 1
         });
         let s = &mut self.v[i];
         s.visto = agora;
         s.onde = onde;
+        s.sem_janela = false;
+        if r.evento == "UserPromptSubmit" {
+            // No segundo pedido em diante o título já é o de verdade.
+            (s.nova, s.janela) = (if s.pedido.is_none() { None } else { Some(false) }, String::new());
+            s.pedido = Some(agora);
+        }
         if !r.pasta.is_empty() { s.nome = r.pasta }
         if !r.titulo.is_empty() { s.titulo = r.titulo }
         let (estado, texto) = match r.evento.as_str() {
@@ -134,57 +199,103 @@ impl Sessoes {
             "Notification" | "PermissionRequest" => (Estado::Espera, match r.tipo.as_str() { "AskUserQuestion" => "Tem uma pergunta para você".into(), "ExitPlanMode" => "Tem um plano para você aprovar".into(), "permission_prompt" => "Precisa da sua permissão".into(), _ if !r.texto.is_empty() => r.texto, _ => "Precisa de uma resposta".into() }),
             _ => (Estado::Trabalha, String::new()),
         };
-        // Pergunta e pedido de permissão podem chegar pelos dois ganchos: vale o primeiro, que diz mais.
-        if estado == Estado::Espera && s.estado == Estado::Espera { return Efeito::Nada }
+        // Pergunta e pedido de permissão podem chegar pelos dois ganchos: vale o primeiro, que diz mais. Mas um plano recusado
+        // não avisa nada, e a sessão segue: depois de vista, a próxima pergunta é outra.
+        let talvez = s.pergunta && s.estado == Estado::Espera && r.tipo == "permission_prompt";
+        let repete = s.novo || talvez && agora.saturating_duration_since(s.desde) < REPETE;
+        if estado == Estado::Espera && s.estado == Estado::Espera && repete { return Efeito::Nada }
+        // No terminal cada tecla adia a repetição, e o tempo não separa a mesma pergunta de uma permissão nova: avisa com um
+        // texto que serve às duas e segue como pergunta, para olhar não virar "Trabalhando" com ela ainda aberta.
+        let incerta = talvez && matches!(s.onde, Onde::Orca | Onde::Terminal);
+        let texto = if incerta { "Precisa de uma resposta".into() } else { texto };
+        s.pergunta = incerta || matches!(r.tipo.as_str(), "AskUserQuestion" | "ExitPlanMode");
         if s.estado != estado || estado != Estado::Trabalha { s.desde = agora }
         (s.estado, s.texto) = (estado, texto);
         s.novo = estado != Estado::Trabalha;
         if s.novo { Efeito::Avisa(s.n) } else { Efeito::Muda }
     }
 
-    /// `exe` é o programa que está na frente. Uns segundos com o app da sessão aberto contam como visto; quem tinha uma
-    /// pergunta provavelmente a respondeu ali.
-    pub fn olha(&mut self, exe: &str) -> bool {
-        let algum = self.v.iter().any(|s| s.novo && s.onde.exe() == exe);
-        self.na_frente = if algum { self.na_frente + 1 } else { 0 };
+    /// A sessão que a pessoa tem diante dos olhos. O app do Claude diz qual é no título da janela; nos outros programas não
+    /// há como ver a aba, e a do último pedido é o melhor palpite. Na dúvida, nenhuma: um aviso a mais é melhor que um a menos.
+    pub fn a_vista(&self, f: &Frente) -> Option<u32> {
+        let mut v: Vec<&Sessao> = self.v.iter().filter(|s| s.onde.exe() == f.exe).collect();
+        if f.exe == "claude.exe" {
+            let b: Vec<_> = v.iter().map(|s| if !s.janela.is_empty() && s.janela == f.titulo { Some(true) } else { bate(&s.titulo, &f.titulo) }).collect();
+            let melhor = b.iter().copied().max().flatten()?;
+            let mut b = b.into_iter();
+            v.retain(|_| b.next() == Some(Some(melhor)));
+            if let [s] = v[..] { return Some(s.n) }
+        }
+        v.into_iter().filter(|s| s.pedido.is_some()).max_by_key(|s| s.pedido).map(|s| s.n)
+    }
+    /// Chame depois de cada recado, com o que está na frente. O título de uma conversa só chega à ilha com o pedido, e o app
+    /// dá nome a uma nova depois do primeiro. Ela se denuncia: o primeiro pedido vem sem título.
+    pub fn repara(&mut self, f: &Frente) {
+        for s in self.v.iter_mut().filter(|s| s.nova.is_none()) { s.nova = Some(f.exe == "claude.exe" && s.onde.exe() == f.exe && s.titulo.is_empty()) }
+    }
+    /// O nome que a janela mostra no começo de uma conversa nova é o dela, se não for o de outra sessão.
+    fn aprende(&mut self, f: &Frente) {
+        if f.exe != "claude.exe" || !self.v.iter().any(|s| s.nova == Some(true)) { return }
+        match self.a_vista(f) {
+            // A pessoa foi ver outra: daqui em diante, um nome desconhecido pode ser de qualquer uma.
+            Some(n) => for s in self.v.iter_mut().filter(|s| s.n != n && s.nova == Some(true)) { s.nova = Some(false) },
+            None => if let Some(s) = self.v.iter_mut().filter(|s| s.nova == Some(true)).max_by_key(|s| s.pedido) {
+                // De volta ao começo do app depois de já ter um nome, a pessoa saiu dela: o próximo nome é de outra.
+                let saiu = !s.janela.is_empty() && f.titulo == "Claude";
+                if saiu || s.pedido.is_none_or(|p| p.elapsed() >= BATISMO) { s.nova = Some(false) } else if f.titulo.ends_with(" — Claude") { s.janela = f.titulo.clone() }
+            },
+        }
+    }
+    /// Uns segundos seguidos com a mesma sessão à vista contam como vista, só ela.
+    pub fn olha(&mut self, f: &Frente) -> bool {
+        self.aprende(f);
+        let n = if self.novas() > 0 { self.a_vista(f).filter(|&n| self.acha(n).is_some_and(|s| s.novo)) } else { None };
+        self.na_frente = if n.is_none() { 0 } else if n == self.olhada { self.na_frente + 1 } else { 1 };
+        self.olhada = n;
         if self.na_frente < 3 { return false }
         self.na_frente = 0;
-        for s in self.v.iter_mut().filter(|s| s.novo && s.onde.exe() == exe) {
-            s.novo = false;
-            // A resposta dada ali é uma notícia: o trabalho recomeça a contar daqui.
-            if s.estado == Estado::Espera { (s.estado, s.texto, s.visto) = (Estado::Trabalha, String::new(), Instant::now()) }
-        }
+        if let Some(s) = self.v.iter_mut().find(|s| Some(s.n) == n) { s.viu() }
         true
     }
-    /// Quantas sessões trabalham de verdade agora: é o que segura o PC acordado. Quem espera por você não conta.
+    /// Quantas sessões trabalham de verdade agora: é o que segura o PC acordado. Quem espera por você não conta, a não ser
+    /// por um tempo depois de você ver a pergunta: recusada, ela não avisa nada.
     pub fn trabalhando(&self) -> usize { self.trabalhando_em(Instant::now()) }
-    fn trabalhando_em(&self, agora: Instant) -> usize { self.v.iter().filter(|s| s.estado == Estado::Trabalha && agora.saturating_duration_since(s.visto) < SEGURA).count() }
+    fn trabalhando_em(&self, agora: Instant) -> usize {
+        self.v.iter().filter(|s| {
+            let ha = agora.saturating_duration_since(s.visto);
+            match s.estado { Estado::Trabalha => ha < SEGURA, Estado::Espera => s.pergunta && !s.novo && ha < RECUSA, _ => false }
+        }).count()
+    }
     pub fn novas(&self) -> usize { self.v.iter().filter(|s| s.novo).count() }
     pub fn acha(&self, n: u32) -> Option<&Sessao> { self.v.iter().find(|s| s.n == n) }
-    /// Quem espera por você primeiro, depois o que mudou por último.
+    /// Quem espera por você primeiro, depois o que mudou por último. A que o clique não achou fica no alto como as novas:
+    /// descendo, podia sair da lista, e o clique ficaria sem resposta.
     pub fn ordem(&self) -> Vec<&Sessao> {
         let mut v: Vec<&Sessao> = self.v.iter().collect();
-        v.sort_by_key(|s| (s.estado != Estado::Espera, !s.novo, std::cmp::Reverse(s.desde)));
+        v.sort_by_key(|s| (s.estado != Estado::Espera, !(s.novo || s.sem_janela), std::cmp::Reverse(s.desde)));
         v.truncate(MAX);
         v
     }
-    /// Leva até a sessão. Devolve se achou para onde ir.
+    /// Leva até a sessão. Devolve se achou para onde ir; se não, a pessoa não viu nada, e ela continua como estava.
     pub fn abre(&mut self, n: u32) -> bool {
         let Some(s) = self.v.iter_mut().find(|s| s.n == n) else { return false };
         s.novo = false;
-        if crate::som::SO.is_some() { return true }
+        s.sem_janela = false;
+        if cfg!(test) || crate::som::SO.is_some() { s.viu(); return true }
         if let Onde::App(id) = &s.onde {
             // O próprio app do Claude abre a sessão por este endereço.
             if id.len() < 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)) {
                 let r = unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(format!("claude://code/continue?session={id}")), None, None, SW_SHOWNORMAL) };
-                if r.0 as isize > 32 { return true }
+                if r.0 as isize > 32 { s.viu(); return true }
             }
         }
-        traz(s.onde.exe())
+        s.sem_janela = !traz(s.onde.exe());
+        if !s.sem_janela { s.viu() }
+        !s.sem_janela
     }
 }
 
-/// Traz para a frente a janela principal de um programa.
+/// Traz para a frente a janela principal de um programa. Devolve se ela existe: se o Windows não deixar trazer, ela pisca na barra.
 fn traz(exe: &'static str) -> bool {
     struct Busca { exe: &'static str, h: HWND }
     unsafe extern "system" fn olha(h: HWND, p: LPARAM) -> BOOL {
@@ -198,7 +309,8 @@ fn traz(exe: &'static str) -> bool {
         let _ = EnumWindows(Some(olha), LPARAM(&raw mut b as isize));
         if b.h.is_invalid() { return false }
         if IsIconic(b.h).as_bool() { let _ = ShowWindow(b.h, SW_RESTORE); }
-        SetForegroundWindow(b.h).as_bool()
+        let _ = SetForegroundWindow(b.h);
+        true
     }
 }
 
@@ -322,7 +434,7 @@ pub fn muda(s: &Saida, liga: bool) {
         let (w, l) = (muda_windows(liga, &exe), if ligado { muda_wsl(liga, &exe) } else { Feito::SemClaude });
         let ok = [&w, &l].contains(&&Feito::Sim) || !liga && ![&w, &l].contains(&&Feito::Falhou);
         let texto = if [&w, &l].contains(&&Feito::Falhou) { "Não deu para mudar as configurações do Claude Code" }
-            else if tem_wsl && !ligado { if ok && liga { "Ligado só no Windows. Com o WSL ligado, marque de novo" } else if liga { "Ligue o WSL e marque de novo" } else { "Com o WSL ligado, desmarque de novo para tirar de lá" } }
+            else if tem_wsl && !ligado { if ok && liga { "Claude avisa só no Windows. Ligue o WSL, desmarque e marque" } else if liga { "Avisos do Claude desligados. Ligue o WSL e marque de novo" } else { "Ainda há avisos no WSL. Com ele ligado, marque e desmarque" } }
             else if !ok { "Não achei o Claude Code neste PC" } else { "" };
         s.manda(Evento::ClaudeMudou { liga: if ok { liga } else { !liga }, ok, texto: texto.into() });
     });
@@ -347,20 +459,314 @@ mod testes {
         assert_eq!(manda(&mut s, r#"{"hook_event_name":"PermissionRequest","session_id":"a","tool_name":"AskUserQuestion"}"#), Efeito::Avisa(1));
         assert_eq!(manda(&mut s, r#"{"hook_event_name":"Notification","session_id":"a","notification_type":"permission_prompt","message":"x"}"#), Efeito::Nada);
         assert_eq!(s.v[0].texto, "Tem uma pergunta para você");
-        // Três leituras seguidas com o app na frente contam como visto; outro programa não.
-        assert!(![0; 5].iter().any(|_| s.olha("chrome.exe")));
-        assert_eq!([s.olha("claude.exe"), s.olha("claude.exe"), s.olha("claude.exe")], [false, false, true]);
-        assert_eq!((s.v[0].estado, s.novas()), (Estado::Trabalha, 0));
+        // Três leituras seguidas com a sessão à vista contam como visto; outro programa não.
+        assert!(!olha3(&mut s, &frente("chrome.exe", "")));
+        let f = no_app("Volume");
+        assert_eq!([s.olha(&f), s.olha(&f), s.olha(&f)], [false, false, true]);
+        assert_eq!((s.v[0].estado, s.novas()), (Estado::Espera, 0));
+        assert_eq!(manda(&mut s, r#"{"hook_event_name":"PostToolUse","session_id":"a","tool_name":"AskUserQuestion"}"#), Efeito::Muda);
+        assert_eq!(s.v[0].estado, Estado::Trabalha);
         assert_eq!(manda(&mut s, r#"{"hook_event_name":"StopFailure","session_id":"b","error":"rate_limit"}"#), Efeito::Avisa(2));
         assert_eq!(s.ordem()[0].texto, "Chegou ao limite de uso");
         assert_eq!(manda(&mut s, r#"{"hook_event_name":"SessionEnd","session_id":"a"}"#), Efeito::Muda);
         assert_eq!(s.v.len(), 1);
     }
 
+    fn frente(exe: &str, titulo: &str) -> Frente { let mut f = Frente::default(); (f.exe, f.titulo) = (exe.into(), titulo.into()); f }
+    fn no_app(titulo: &str) -> Frente { frente("claude.exe", &format!("{titulo} — Claude")) }
+    fn olha3(s: &mut Sessoes, f: &Frente) -> bool { [0; 3].map(|_| s.olha(f)).contains(&true) }
+    /// Um evento de uma sessão do Orca (`entrada` "orca") ou de outro lugar.
+    fn ev(s: &mut Sessoes, entrada: &str, evento: &str, id: &str, titulo: &str, tipo: &str) -> Efeito {
+        let json = format!(r#"{{"hook_event_name":"{evento}","session_id":"{id}","session_title":"{titulo}","tool_name":"{tipo}","notification_type":"{tipo}"}}"#);
+        s.chega(&le_gancho(&json, &args(&[entrada, if entrada == "claude-desktop" { "local_1" } else { "" }, "", "", "/x/ilha"])).unwrap().vira())
+    }
+    const APP: &str = "claude-desktop";
+
+    #[test]
+    fn no_app_so_a_do_titulo_esta_a_vista() {
+        let mut s = Sessoes::default();
+        let longo = "Conserto ".repeat(30);
+        // 1 e 2 são começo uma da outra; 3 é cortada; 4 é, inteira, o começo da 3 até o corte.
+        let ate_o_corte = resumo(&longo).trim_end_matches('…').to_string();
+        for (id, t) in [("a", "Design"), ("b", "Design e **funcionalidades**  do `PC Island`"), ("c", longo.as_str()), ("d", ate_o_corte.as_str())] { ev(&mut s, APP, "Stop", id, t, ""); }
+        assert!(s.v[2].titulo.ends_with('…') && s.v[3].titulo == ate_o_corte);
+        let ve = |s: &Sessoes, t: &str| s.a_vista(&no_app(t));
+        assert_eq!([ve(&s, "Design"), ve(&s, "Design e **funcionalidades** do `PC Island`"), ve(&s, longo.trim()), ve(&s, &ate_o_corte)], [Some(1), Some(2), Some(3), Some(4)]);
+        assert_eq!([ve(&s, "Design e"), ve(&s, "Outra"), s.a_vista(&frente("claude.exe", "Claude")), s.a_vista(&frente("claude.exe", "")), s.a_vista(&frente("orca.exe", "Design — Claude"))], [None; 5]);
+        // Sem título guardado, nem uma sessão sozinha conta.
+        let mut so = Sessoes::default();
+        ev(&mut so, APP, "Stop", "z", "", "");
+        assert_eq!(so.a_vista(&frente("claude.exe", "")), None);
+        // Olhar uma não mexe nas outras.
+        assert!(olha3(&mut s, &no_app("Design")));
+        assert_eq!(s.v.iter().map(|s| s.novo).collect::<Vec<_>>(), [false, true, true, true]);
+        // Dois títulos iguais: a do último pedido.
+        ev(&mut s, APP, "UserPromptSubmit", "e", "Design", "");
+        assert_eq!(ve(&s, "Design"), Some(5));
+        ev(&mut s, APP, "UserPromptSubmit", "a", "Design", "");
+        assert_eq!(ve(&s, "Design"), Some(1));
+        // Reticências escritas pela pessoa não viram "qualquer coisa que comece assim".
+        assert_eq!((bate("Design…", "Design e mais — Claude"), bate("Design…", "Design… — Claude")), (None, Some(true)));
+    }
+
+    #[test]
+    fn no_orca_vale_a_do_ultimo_pedido() {
+        let mut s = Sessoes::default();
+        let f = frente("orca.exe", "");
+        ev(&mut s, "orca", "Stop", "a", "", "");
+        ev(&mut s, "cli", "Stop", "t", "", "");
+        // A ilha acabou de abrir e não viu nenhum pedido: mesmo a única conhecida pode não ser a que está na tela.
+        assert_eq!((s.a_vista(&f), s.a_vista(&frente("windowsterminal.exe", ""))), (None, None));
+        assert!(!olha3(&mut s, &f) && s.novas() == 2);
+        ev(&mut s, "orca", "Stop", "b", "", "");
+        for (id, n) in [("a", 1), ("b", 3), ("a", 1)] { ev(&mut s, "orca", "UserPromptSubmit", id, "", ""); assert_eq!(s.a_vista(&f), Some(n)) }
+        for id in ["a", "b"] { ev(&mut s, "orca", "Stop", id, "", ""); }
+        assert!(olha3(&mut s, &f));
+        assert_eq!(s.v.iter().map(|s| (s.n, s.novo)).collect::<Vec<_>>(), [(1, false), (2, true), (3, true)]);
+        // A outra continua com a marca, por mais que o Orca fique na frente.
+        assert!(!olha3(&mut s, &f) && s.novas() == 2);
+    }
+
+    #[test]
+    fn as_tres_leituras_sao_da_mesma_sessao() {
+        let mut s = Sessoes::default();
+        for id in ["a", "b"] { ev(&mut s, APP, "Stop", id, id, ""); }
+        let (a, b) = (no_app("a"), no_app("b"));
+        assert_eq!([&a, &a, &b, &b, &a, &a].map(|f| s.olha(f)), [false; 6]);
+        assert_eq!(s.novas(), 2);
+        assert!(s.olha(&a));
+        assert_eq!((s.v[0].novo, s.v[1].novo), (false, true));
+        // Outro programa no meio recomeça a conta.
+        assert_eq!([&b, &b, &frente("chrome.exe", ""), &b, &b].map(|f| s.olha(f)), [false; 5]);
+        assert!(s.olha(&b));
+    }
+
+    #[test]
+    fn pergunta_vista_continua_esperando_e_permissao_nao() {
+        let mut s = Sessoes::default();
+        let f = no_app("T");
+        for tipo in ["AskUserQuestion", "ExitPlanMode"] {
+            assert_eq!(ev(&mut s, APP, "PermissionRequest", "a", "T", tipo), Efeito::Avisa(1));
+            assert!(olha3(&mut s, &f));
+            assert_eq!((s.v[0].estado, s.novas(), s.trabalhando()), (Estado::Espera, 0, 1), "{tipo}");
+            // O segundo gancho da mesma pergunta chega depois de vista, e não é novidade.
+            assert_eq!(ev(&mut s, APP, "Notification", "a", "T", "permission_prompt"), Efeito::Nada);
+            ev(&mut s, APP, "PostToolUse", "a", "T", tipo);
+            assert_eq!(s.v[0].estado, Estado::Trabalha);
+        }
+        // Um plano recusado não avisa: o plano seguinte, e a permissão bem depois, são outra coisa.
+        for _ in 0..2 { assert_eq!(ev(&mut s, APP, "PermissionRequest", "a", "T", "ExitPlanMode"), Efeito::Avisa(1)); assert!(olha3(&mut s, &f)) }
+        s.v[0].desde -= REPETE;
+        assert_eq!(ev(&mut s, APP, "Notification", "a", "T", "permission_prompt"), Efeito::Avisa(1));
+        assert!(olha3(&mut s, &f));
+        assert_eq!((s.v[0].estado, s.novas()), (Estado::Trabalha, 0));
+        ev(&mut s, APP, "Notification", "a", "T", "elicitation_dialog");
+        assert!(olha3(&mut s, &f) && s.v[0].estado == Estado::Trabalha);
+    }
+
+    /// Um plano visto e, `seg` segundos depois, o aviso de permissão. Devolve o efeito e o texto, e o estado depois de olhar.
+    fn plano_e_permissao(entrada: &str, f: &Frente, seg: u64) -> (Efeito, String, Estado) {
+        let mut s = Sessoes::default();
+        ev(&mut s, entrada, "UserPromptSubmit", "a", "T", "");
+        ev(&mut s, entrada, "PermissionRequest", "a", "T", "ExitPlanMode");
+        assert!(olha3(&mut s, f));
+        s.v[0].desde -= Duration::from_secs(seg);
+        let e = ev(&mut s, entrada, "Notification", "a", "T", "permission_prompt");
+        let texto = s.v[0].texto.clone();
+        olha3(&mut s, f);
+        (e, texto, s.v[0].estado)
+    }
+
+    #[test]
+    fn permissao_depois_de_um_plano_recusado_avisa() {
+        let plano = "Tem um plano para você aprovar".to_string();
+        for (entrada, f) in [(APP, no_app("T")), ("claude-vscode", frente("code.exe", ""))] {
+            assert_eq!(plano_e_permissao(entrada, &f, 7), (Efeito::Nada, plano.clone(), Estado::Espera), "{entrada}");
+            assert_eq!(plano_e_permissao(entrada, &f, 40), (Efeito::Avisa(1), "Precisa da sua permissão".into(), Estado::Trabalha), "{entrada}");
+        }
+        // Aqui pode ser a mesma pergunta, atrasada pelas teclas: avisa, mas olhar não a dá por respondida.
+        for (entrada, f) in [("cli", frente("windowsterminal.exe", "")), ("orca", frente("orca.exe", ""))] {
+            assert_eq!(plano_e_permissao(entrada, &f, 7), (Efeito::Nada, plano.clone(), Estado::Espera), "{entrada}");
+            assert_eq!(plano_e_permissao(entrada, &f, 90), (Efeito::Avisa(1), "Precisa de uma resposta".into(), Estado::Espera), "{entrada}");
+        }
+        // Outro tipo de pedido nunca é a repetição da pergunta.
+        let mut s = Sessoes::default();
+        ev(&mut s, APP, "PermissionRequest", "a", "T", "AskUserQuestion");
+        assert!(olha3(&mut s, &no_app("T")));
+        assert_eq!(ev(&mut s, APP, "Notification", "a", "T", "elicitation_dialog"), Efeito::Avisa(1));
+    }
+
+    /// Um pedido, como a ilha recebe: o recado e, em seguida, o que está na frente.
+    fn pede(s: &mut Sessoes, id: &str, titulo: &str, f: &Frente) { manda(s, &format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{id}","session_title":"{titulo}"}}"#)); s.repara(f) }
+    fn para(s: &mut Sessoes, id: &str) { manda(s, &format!(r#"{{"hook_event_name":"Stop","session_id":"{id}"}}"#)); }
+
+    /// O título só vem com o pedido, e o app dá nome à conversa depois do primeiro: a ilha aprende o nome pela janela.
+    #[test]
+    fn conversa_nova_no_app_aprende_o_nome_pela_janela() {
+        let mut s = Sessoes::default();
+        pede(&mut s, "a", "", &frente("claude.exe", "Claude"));
+        // A janela muda de nome sozinha nos primeiros segundos: vale o último.
+        for t in ["Nova sessão", "Nome definitivo"] { assert!(!s.olha(&no_app(t))); assert_eq!(s.a_vista(&no_app(t)), Some(1), "{t}") }
+        para(&mut s, "a");
+        assert_eq!((s.a_vista(&no_app("Nome definitivo")), s.a_vista(&no_app("Outra"))), (Some(1), None));
+        assert!(olha3(&mut s, &no_app("Nome definitivo")) && s.novas() == 0);
+        // No segundo pedido o título vem certo, e o aprendido já não vale.
+        pede(&mut s, "a", "Nome certo", &no_app("Nome certo"));
+        assert_eq!((s.a_vista(&no_app("Nome certo")), s.a_vista(&no_app("Nome definitivo"))), (Some(1), None));
+    }
+
+    /// Duas conversas novas seguidas: cada uma fica com o próprio nome, e quem termina longe dos olhos avisa.
+    #[test]
+    fn duas_conversas_novas_seguidas_nao_trocam_de_nome() {
+        let mut s = Sessoes::default();
+        let inicio = frente("claude.exe", "Claude");
+        pede(&mut s, "a", "", &inicio);
+        for t in ["Provisório", "Nome A"] { s.olha(&no_app(t)); }
+        // A pessoa volta ao começo e abre outra. O app mostra o nome dela uns 2 s antes de o pedido chegar à ilha.
+        s.olha(&inicio);
+        s.olha(&no_app("Nome B"));
+        pede(&mut s, "b", "", &no_app("Nome B"));
+        s.olha(&no_app("Nome B"));
+        assert_eq!((s.v[0].janela.as_str(), s.v[1].janela.as_str()), ("Nome A — Claude", "Nome B — Claude"));
+        para(&mut s, "a");
+        assert_eq!((s.a_vista(&no_app("Nome B")), s.acha(1).unwrap().novo), (Some(2), true));
+        assert!(!olha3(&mut s, &no_app("Nome B")) && s.novas() == 1);
+    }
+
+    /// O agente que volta e a mensagem de outra sessão chegam como um pedido. Não dizem onde a pessoa está.
+    #[test]
+    fn agente_que_volta_nao_conta_como_pedido_da_pessoa() {
+        for texto in [r"<task-notification>\n<task-id>x</task-id>", "  <task-notification>", r#"<agent-message from=\"a1\">\nx"#, r#"<cross-session-message from=\"uds:/x\" from-name=\"o\">\nx"#] {
+            let volta = |s: &mut Sessoes, entrada: &str, id: &str, titulo: &str| s.chega(&le_gancho(&format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{id}","session_title":"{titulo}","prompt":"{texto}"}}"#), &args(&[entrada, "", "", "", "/x/ilha"])).unwrap().vira());
+            let mut s = Sessoes::default();
+            let f = frente("orca.exe", "");
+            for id in ["a", "b"] { ev(&mut s, "orca", "UserPromptSubmit", id, "", ""); }
+            ev(&mut s, "orca", "Stop", "a", "", "");
+            assert_eq!((volta(&mut s, "orca", "a", ""), s.a_vista(&f)), (Efeito::Muda, Some(2)), "{texto}");
+            assert_eq!((s.v[0].estado, s.novas()), (Estado::Trabalha, 0), "voltou a trabalhar");
+            assert_eq!(ev(&mut s, "orca", "Stop", "a", "", ""), Efeito::Avisa(1));
+            assert!(!olha3(&mut s, &f) && s.novas() == 1);
+        }
+        // Com a ilha recém-aberta: a pessoa olha uma conversa que a ilha não conhece, e o agente de outra volta.
+        let mut s = Sessoes::default();
+        let r = le_gancho(r#"{"hook_event_name":"UserPromptSubmit","session_id":"a","session_title":"Conversa A","prompt":"<task-notification>"}"#, &args(&[APP, "local_1", "", "", "/x/ilha"])).unwrap();
+        s.chega(&r.vira());
+        s.repara(&no_app("Conversa B"));
+        ev(&mut s, APP, "Stop", "a", "Conversa A", "");
+        assert!(!olha3(&mut s, &no_app("Conversa B")) && s.novas() == 1 && s.v[0].janela.is_empty());
+    }
+
+    /// Um pedido de verdade numa conversa antiga também não a faz passar por nova.
+    #[test]
+    fn conversa_que_ja_tem_titulo_nao_e_nova() {
+        let mut s = Sessoes::default();
+        pede(&mut s, "a", "Conversa A", &no_app("Conversa B"));
+        assert_eq!(s.v[0].nova, Some(false));
+        s.olha(&no_app("Conversa B"));
+        assert_eq!((s.a_vista(&no_app("Conversa B")), s.a_vista(&no_app("Conversa A"))), (None, Some(1)));
+    }
+
+    /// Com pouca memória, o app encerra as conversas paradas. O aviso que ninguém viu continua.
+    #[test]
+    fn o_app_que_encerra_a_conversa_nao_leva_o_aviso() {
+        let acaba = |s: &mut Sessoes, entrada: &str, motivo: &str| s.chega(&le_gancho(&format!(r#"{{"hook_event_name":"SessionEnd","session_id":"a","reason":"{motivo}"}}"#), &args(&[entrada, if entrada == APP { "local_1" } else { "" }, "", "", "/x/ilha"])).unwrap().vira());
+        let fim = |entrada: &str, evento: &str, ha: Duration, motivo: &str| {
+            let mut s = Sessoes::default();
+            ev(&mut s, entrada, evento, "a", "T", "permission_prompt");
+            s.v[0].desde -= ha;
+            (acaba(&mut s, entrada, motivo), s.v.len(), s.novas())
+        };
+        let (fica, sai) = ((Efeito::Nada, 1, 1), || (Efeito::Muda, 0, 0));
+        assert_eq!([fim(APP, "Stop", PARADA, "other"), fim(APP, "StopFailure", PARADA, "other")], [fica, (Efeito::Nada, 1, 1)]);
+        // Trabalhando ou esperando uma resposta, não há mais o que abrir; num terminal ou com um /clear, foi a pessoa que fechou.
+        assert_eq!([fim(APP, "UserPromptSubmit", PARADA, "other"), fim(APP, "Notification", PARADA, "other"), fim("orca", "Stop", PARADA, "other"), fim("cli", "Stop", PARADA, "other"), fim(APP, "Stop", PARADA, "clear")], [sai(), sai(), sai(), sai(), sai()]);
+        // Um `claude -p` de dentro da conversa responde e sai: não é a conversa.
+        assert_eq!(fim(APP, "Stop", Duration::ZERO, "other"), sai());
+        // Já vista, ela sai.
+        let mut s = Sessoes::default();
+        ev(&mut s, APP, "Stop", "a", "T", "");
+        s.v[0].desde -= PARADA;
+        assert!(olha3(&mut s, &no_app("T")));
+        assert_eq!((acaba(&mut s, APP, "other"), s.v.len()), (Efeito::Muda, 0));
+    }
+
+    /// Ver a pergunta olhando para a sessão ou abrindo-a pelo aviso dá no mesmo, até depois de ele esperar muito.
+    #[test]
+    fn abrir_pelo_aviso_conta_como_ver() {
+        for (clica, plano) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut s = Sessoes::default();
+            if plano { ev(&mut s, APP, "PermissionRequest", "a", "T", "ExitPlanMode") } else { ev(&mut s, APP, "Notification", "a", "T", "permission_prompt") };
+            let Some(antes) = s.v[0].visto.checked_sub(RECUSA) else { return }; // PC ligado há pouco
+            (s.v[0].desde, s.v[0].visto) = (antes, antes);
+            assert_eq!((s.novas(), s.trabalhando()), (1, 0));
+            assert!(if clica { s.abre(1) } else { olha3(&mut s, &no_app("T")) });
+            assert_eq!((s.v[0].estado, s.novas(), s.trabalhando()), (if plano { Estado::Espera } else { Estado::Trabalha }, 0, 1), "clica={clica} plano={plano}");
+        }
+    }
+
+    #[test]
+    fn nome_comprido_que_o_app_corta_e_reconhecido() {
+        let nome = "Conserto da tela de limites quando a conta do Claude no WSL perde o login no meio da leitura";
+        let na_janela = no_app(&corta(nome, 80));
+        assert!(nome.chars().count() > 80 && na_janela.titulo.contains('…'));
+        let mut s = Sessoes::default();
+        for _ in 0..2 { pede(&mut s, "a", nome, &na_janela); assert_eq!(s.a_vista(&na_janela), Some(1)) }
+        assert_eq!(s.a_vista(&no_app(&corta(&nome.replace("tela", "aba"), 80))), None);
+    }
+
+    /// Um nome desconhecido só é o da conversa nova se nada disser o contrário: senão, a pessoa perderia o aviso dela.
+    #[test]
+    fn nome_desconhecido_nem_sempre_e_o_da_conversa_nova() {
+        let ve = |s: &mut Sessoes, t: &str| { s.olha(&no_app(t)); s.a_vista(&no_app(t)) };
+        // Conversa antiga, de antes de a ilha abrir: a janela mostra o título que veio com o pedido.
+        let mut s = Sessoes::default();
+        pede(&mut s, "a", "Antiga", &no_app("Antiga"));
+        assert_eq!([ve(&mut s, "Outra antiga"), ve(&mut s, "Antiga")], [None, Some(1)]);
+        // A pessoa mandou o pedido e foi ver outra sessão conhecida; depois, uma que a ilha não conhece.
+        pede(&mut s, "b", "", &frente("claude.exe", "Claude"));
+        assert_eq!([ve(&mut s, "Antiga"), ve(&mut s, "Desconhecida")], [Some(1), None]);
+        // Passado o primeiro minuto, o nome já não muda sozinho.
+        pede(&mut s, "c", "", &frente("claude.exe", "Claude"));
+        s.v[2].pedido = Some(Instant::now() - BATISMO);
+        assert_eq!([ve(&mut s, "Tarde demais"), s.a_vista(&no_app("Tarde demais"))], [None; 2]);
+        // Fora de uma conversa, ou em outro programa, não há nome para aprender.
+        pede(&mut s, "d", "", &frente("claude.exe", "Claude"));
+        s.olha(&frente("claude.exe", "Claude"));
+        s.olha(&frente("chrome.exe", "Página — Claude"));
+        assert!(s.v[3].janela.is_empty() && s.v[3].nova == Some(true));
+        // Pedido feito com outro programa na frente: não se sabe onde ela está.
+        pede(&mut s, "e", "", &frente("chrome.exe", "x"));
+        assert_eq!(s.v[4].nova, Some(false));
+    }
+
+    #[test]
+    fn a_linha_diz_que_nao_achou_a_janela_ate_a_proxima_noticia() {
+        let mut s = Sessoes::default();
+        ev(&mut s, "cli", "UserPromptSubmit", "a", "", "");
+        assert_eq!(s.v[0].linha(), "Trabalhando");
+        s.v[0].sem_janela = true;
+        assert_eq!(s.v[0].linha(), SEM_JANELA);
+        ev(&mut s, "cli", "Stop", "a", "", "");
+        assert_eq!(s.v[0].linha(), "Terminou");
+    }
+
+    #[test]
+    fn a_que_o_clique_nao_achou_continua_na_lista() {
+        let mut s = Sessoes::default();
+        for i in 0..=MAX { ev(&mut s, "cli", "Stop", &i.to_string(), "", ""); s.v[i].novo = i == 0; s.v[i].desde += Duration::from_secs(i as u64) }
+        assert_eq!(s.ordem()[0].n, 1);
+        // O que `abre` faz quando não acha a janela.
+        (s.v[0].novo, s.v[0].sem_janela) = (false, true);
+        assert_eq!((s.ordem()[0].n, s.ordem()[0].linha()), (1, SEM_JANELA));
+        // Com outra notícia ela volta ao lugar dela.
+        s.v[0].sem_janela = false;
+        assert!(s.ordem().iter().all(|s| s.n != 1));
+    }
+
     #[test]
     fn so_quem_trabalha_segura_o_pc() {
         let mut s = Sessoes::default();
-        let ev = |e: &str, id: &str| format!(r#"{{"hook_event_name":"{e}","session_id":"{id}","tool_name":"ExitPlanMode","error":"x"}}"#);
+        let ev = |e: &str, id: &str| format!(r#"{{"hook_event_name":"{e}","session_id":"{id}","session_title":"T{id}","tool_name":"ExitPlanMode","notification_type":"permission_prompt","error":"x"}}"#);
         assert_eq!(s.trabalhando(), 0);
         for id in ["a", "b", "c", "d"] { manda(&mut s, &ev("UserPromptSubmit", id)); }
         assert_eq!(s.trabalhando(), 4);
@@ -371,10 +777,10 @@ mod testes {
         assert_eq!([s.trabalhando_em(min(179)), s.trabalhando_em(min(180)), s.trabalhando_em(min(9999))], [1, 0, 0]);
         s.v.iter_mut().find(|s| s.id == "d").unwrap().visto = min(170);
         assert_eq!(s.trabalhando_em(min(300)), 1);
-        // Respondida no app dela, a que esperava volta a trabalhar, e o tempo parado não conta.
-        manda(&mut s, &ev("PermissionRequest", "d"));
+        // Liberada no app dela, a que esperava volta a trabalhar, e o tempo parado não conta.
+        manda(&mut s, &ev("Notification", "d"));
         let antes = Instant::now();
-        for _ in 0..3 { s.olha("claude.exe"); }
+        olha3(&mut s, &no_app("Td"));
         let d = s.v.iter().find(|s| s.id == "d").unwrap();
         assert!(d.estado == Estado::Trabalha && d.visto >= antes);
         assert_eq!(s.trabalhando(), 1);
@@ -392,7 +798,7 @@ mod testes {
         assert_eq!((resumo("## Pronto\n\nO checkout voltou a funcionar."), resumo("# Só título"), resumo("")), ("O checkout voltou a funcionar.".into(), "Só título".into(), String::new()));
         assert_eq!(corta("abcdef", 4), "abc…");
         let onde = |a: &[&str]| { let mut s = Sessoes::default(); s.chega(&le_gancho(&j("Stop"), &args(a)).unwrap().vira()); s.v.remove(0).onde };
-        assert_eq!([onde(&["cli", "", "orca", "x", ""]), onde(&["claude-vscode", "", "", "", ""]), onde(&["cli", "", "", "", ""]), onde(&["claude-desktop", "local_1", "", "", ""])], [Onde::Orca, Onde::VsCode, Onde::Terminal, Onde::App("local_1".into())]);
+        assert_eq!([onde(&["cli", "", "orca", "x", ""]), onde(&["claude-vscode", "", "", "", ""]), onde(&["cli", "", "", "", ""]), onde(&["claude-desktop", "local_1", "", "", ""]), onde(&["orca", "", "", "", ""])], [Onde::Orca, Onde::VsCode, Onde::Terminal, Onde::App("local_1".into()), Onde::Orca]);
     }
 
     #[test]

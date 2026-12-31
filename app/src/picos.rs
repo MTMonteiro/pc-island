@@ -27,8 +27,8 @@ const SALTO: i64 = 30;
 const ESPERA: i64 = 4;
 const MAX: usize = 40;
 const VALIDADE: i64 = 7 * 86400;
-/// Abaixo disto ninguém leva a culpa: 10% do PC, ou 0,3 GB.
-const CULPA: [f32; 2] = [10.0, 0.3];
+/// Abaixo disto ninguém leva a culpa: 10% do PC, ou 0,3 GB. Vale também para o alerta.
+pub const CULPA: [f32; 2] = [10.0, 0.3];
 
 /// De quanto em quanto tempo medir os programas. Num pico longo a resposta já não muda, e medir também custa.
 fn ritmo(idade: i64) -> i64 { match idade { ..60 => 10, 60..600 => 30, _ => 120 } }
@@ -56,6 +56,8 @@ pub struct Picos {
     pedido: Option<i64>,
     lida: Option<i64>,
     grava: bool,
+    /// Os que têm data no futuro: com o relógio atrasado na partida, são os de verdade. Não aparecem, mas continuam no disco.
+    futuro: Vec<Pico>,
 }
 
 impl Picos {
@@ -72,7 +74,10 @@ impl Picos {
         }
         self.ultimo = agora;
         for (i, v) in [cpu, mem].into_iter().enumerate() { self.olha(i, v, agora) }
+        let antes = self.lista.len();
         self.lista.retain(|p| vale(p, agora));
+        // O vencido sai do disco também, sem esperar o próximo pico.
+        self.grava |= self.lista.len() != antes;
         // Um episódio que acabou de começar pede uma medida nova: a do outro pode ser de minutos atrás. Num respiro, espera
         // para ver se continua.
         let quer = self.vigias.iter().flatten().any(|g| { let idade = agora - g.inicio; g.baixos == 0 && idade >= ESPERA && self.pedido.is_none_or(|p| p < g.inicio || agora - p >= ritmo(idade)) });
@@ -149,15 +154,22 @@ impl Picos {
         }
     }
 
-    /// O texto do arquivo, quando um pico se confirma e quando termina.
-    pub fn a_gravar(&mut self) -> Option<String> { std::mem::take(&mut self.grava).then(|| self.lista.iter().map(linha).collect()) }
+    /// Esquece tudo, também o que está acontecendo, e deixa o arquivo para ser apagado.
+    pub fn esquece(&mut self) { *self = Picos { grava: true, ..Default::default() } }
+
+    /// O texto do arquivo, quando um pico se confirma, termina ou vence. Vazio quando não sobrou nenhum.
+    pub fn a_gravar(&mut self) -> Option<String> { std::mem::take(&mut self.grava).then(|| self.lista.iter().chain(&self.futuro).map(linha).collect()) }
 
     fn do_texto(t: &str, agora: i64) -> Self {
         // Uma linha sem o fim ficou pela metade.
-        let mut lista: Vec<Pico> = t.split_inclusive('\n').filter_map(|l| da_linha(l.strip_suffix('\n')?)).filter(|p| vale(p, agora) && p.inicio <= agora + 86400).collect();
+        let (mut lista, mut futuro): (Vec<Pico>, Vec<Pico>) = t.split_inclusive('\n').filter_map(|l| da_linha(l.strip_suffix('\n')?)).filter(|p| vale(p, agora)).partition(|p| p.inicio <= agora + 86400);
         lista.sort_by_key(|p| std::cmp::Reverse(p.inicio));
         lista.truncate(MAX);
-        Picos { lista, ..Default::default() }
+        // O que ficou de fora venceu com o PC desligado, ou é lixo: sai do disco também. O do futuro sozinho não é motivo:
+        // pode ser o relógio atrasado na partida, e com a hora certa ele volta a aparecer quando a ilha abrir de novo.
+        let grava = lista.len() + futuro.len() != t.split_inclusive('\n').count();
+        if grava { futuro.clear() }
+        Picos { lista, grava, futuro, ..Default::default() }
     }
 
     /// O que ficou guardado da última vez. Nos testes, picos de mentira: as capturas podem ser publicadas.
@@ -198,7 +210,7 @@ fn da_linha(l: &str) -> Option<Pico> {
 fn arquivo() -> Option<PathBuf> { Some(crate::abas::pasta()?.join("picos.txt")) }
 
 /// Um arquivo cheio de lixo não passa de alguns KB lidos.
-fn le_de(a: &Path) -> String {
+pub(crate) fn le_de(a: &Path) -> String {
     use std::io::Read;
     let mut b = Vec::new();
     if let Ok(f) = std::fs::File::open(a) { let _ = f.take(64 << 10).read_to_end(&mut b); }
@@ -206,7 +218,7 @@ fn le_de(a: &Path) -> String {
 }
 
 /// Escreve ao lado e troca: se o PC cair no meio, fica o arquivo de antes.
-fn grava_em(a: &Path, t: &str) -> std::io::Result<()> {
+pub(crate) fn grava_em(a: &Path, t: &str) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(p) = a.parent() { std::fs::create_dir_all(p)? }
     let novo = a.with_extension("tmp");
@@ -217,10 +229,16 @@ fn grava_em(a: &Path, t: &str) -> std::io::Result<()> {
     std::fs::rename(&novo, a)
 }
 
-/// Espera o disco: chame fora da interface.
+/// Sem nada para lembrar, o arquivo some, com o que uma gravação interrompida possa ter deixado ao lado.
+fn guarda_em(a: &Path, t: &str) {
+    if !t.is_empty() { let _ = grava_em(a, t); return }
+    for a in [a.to_path_buf(), a.with_extension("tmp")] { let _ = std::fs::remove_file(a); }
+}
+
+/// Espera o disco: chame fora da interface. Um texto vazio apaga o arquivo.
 pub fn grava(t: &str) {
     if crate::som::SO.is_some() { return }
-    if let Some(a) = arquivo() { let _ = grava_em(&a, t); }
+    if let Some(a) = arquivo() { guarda_em(&a, t) }
 }
 
 /// "40 s", "2 min", "1 h 20 min".
@@ -469,6 +487,65 @@ mod testes {
         assert_eq!((Picos::do_texto(&le_de(&arq), T).lista(), arq.with_extension("tmp").exists()), (&v[..], false));
         std::fs::write(&arq, [b"\xff\xfe\0\0lixo\n".as_slice(), &t.as_bytes()[..t.len() - 9]].concat()).unwrap();
         assert_eq!(Picos::do_texto(&le_de(&arq), T).lista(), &v[..3], "o lixo e a linha cortada ficam de fora");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn o_vencido_sai_do_disco() {
+        let mut c = Pc::novo();
+        c.roda(30, 99.0, 0.0, &[]).roda(3600, 5.0, 0.0, &[]).roda(30, 99.0, 0.0, &[]).roda(20, 5.0, 0.0, &[]);
+        let t = c.p.a_gravar().unwrap();
+        assert_eq!(t.lines().count(), 2);
+        // Com a ilha ligada: o primeiro vence, e depois o outro.
+        c.p.tique(5.0, 5.0, T + 28 + VALIDADE);
+        assert!(c.p.a_gravar().is_none(), "ainda vale");
+        c.p.tique(5.0, 5.0, T + 29 + VALIDADE);
+        assert_eq!(c.p.a_gravar().map(|t| t.lines().count()), Some(1));
+        c.p.tique(5.0, 5.0, T + 31 + VALIDADE);
+        assert!(c.p.a_gravar().is_none(), "uma gravação só");
+        c.p.tique(5.0, 5.0, T + 8000 + VALIDADE);
+        assert_eq!(c.p.a_gravar().as_deref(), Some(""));
+        // Com o PC desligado.
+        assert!(Picos::do_texto(&t, T + 4000).a_gravar().is_none() && Picos::do_texto("", T).a_gravar().is_none(), "nada mudou");
+        assert_eq!(Picos::do_texto(&t, T + 1000 + VALIDADE).a_gravar().map(|t| t.lines().count()), Some(1));
+        assert_eq!(Picos::do_texto(&t, T + 8000 + VALIDADE).a_gravar().as_deref(), Some(""));
+        // Com o relógio atrasado na partida somem só da tela.
+        let mut p = Picos::do_texto(&t, T - 2 * 86400);
+        assert!(p.lista().is_empty() && p.a_gravar().is_none());
+        p.tique(5.0, 5.0, T - 2 * 86400);
+        p.tique(5.0, 5.0, T + 4000);
+        assert!(p.a_gravar().is_none(), "nem quando a hora é acertada com a ilha aberta");
+        // Nem se houver um pico antes de a hora ser acertada.
+        let mut p = Picos::do_texto(&t, T - 2 * 86400);
+        for i in 0..20 { p.tique(99.0, 5.0, T - 2 * 86400 + i * 2); }
+        let com_o_novo = p.a_gravar().unwrap();
+        assert_eq!((p.lista().len(), com_o_novo.lines().count()), (1, 3));
+        assert_eq!(Picos::do_texto(&com_o_novo, T + 4000).lista().len(), 3);
+        p.esquece();
+        assert_eq!(p.a_gravar().as_deref(), Some(""), "desligar a lista apaga todos");
+        // Um do futuro não segura no disco o que venceu.
+        assert_eq!(Picos::do_texto(&format!("{t}{}\t20\tcpu\t99\n", T + 30 * 86400), T + 8000 + VALIDADE).a_gravar().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn desligar_apaga() {
+        let mut c = Pc::novo();
+        c.roda(30, 99.0, 0.0, &[("X", 90.0, 1.0)]);
+        let d = std::env::temp_dir().join(format!("pc-island-apaga-{}", std::process::id()));
+        let arq = d.join("picos.txt");
+        guarda_em(&arq, &c.p.a_gravar().unwrap());
+        std::fs::write(arq.with_extension("tmp"), "resto").unwrap();
+        assert!(arq.exists());
+        c.p.esquece();
+        let t = c.p.a_gravar().unwrap();
+        assert!(c.p.lista().is_empty() && t.is_empty());
+        for _ in 0..2 { guarda_em(&arq, &t); }
+        assert!(!arq.exists() && !arq.with_extension("tmp").exists());
+        c.p.amostra(&a(&[("X", 90.0, 1.0)]), c.t);
+        c.p.encerra();
+        assert!(c.p.a_gravar().is_none(), "o pico que estava acontecendo não volta");
+        c.roda(30, 99.0, 0.0, &[]);
+        assert_eq!(c.p.lista().len(), 1, "ligando de novo, começa do zero");
         let _ = std::fs::remove_dir_all(d);
     }
 

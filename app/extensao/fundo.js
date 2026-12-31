@@ -38,9 +38,6 @@ async function aplica(id, pct) {
   await muda();
 }
 
-// Resumo de como a página toca o som: só números, sem títulos nem endereços completos.
-const diagnostica = async id => ((await roda(id, () => window[Symbol.for('pc-island')]?.resumo?.() ?? { quadro: location.host, semControle: true })) ?? []).map(r => r.result).filter(Boolean);
-
 // Descansar abas: o Chrome tira a página da memória e a recarrega quando a pessoa volta. O que estava digitado se perde,
 // por isso cada página é olhada por dentro antes.
 const acordada = t => !t.discarded && t.status !== 'unloaded';
@@ -52,6 +49,10 @@ const parada = (t, v, min) => acordada(t) && t.status === 'complete' && t.autoDi
 
 // Roda dentro da página, no mundo isolado: o site não vê nem atrapalha. Na dúvida, diz que tem algo digitado.
 function digitada() {
+  // O leitor de PDF não deixa ver se há um formulário preenchido.
+  if (document.contentType === 'application/pdf') return true;
+  // E-mail e agenda param de avisar quando a página sai da memória. O próprio Chrome também poupa estas.
+  if (window === top && globalThis.Notification?.permission === 'granted') return true;
   const casa = (e, s) => { try { return e.matches(s); } catch { return false; } }; // seletor que o Chrome antigo não conhece
   // O valor de fábrica que o navegador daria ao campo: uma barra sem valor, por exemplo, começa no meio.
   // O tipo vai por último, para o meio sair já dos limites certos.
@@ -88,28 +89,45 @@ function digitada() {
   return document.designMode === 'on' || olha(document); // designMode: página inteira editável, dos editores antigos
 }
 
-// Só dorme a página que respondeu "nada digitado" em todos os quadros, e a tempo.
-async function livre(id) {
-  const r = await Promise.race([roda(id, digitada, [], 'ISOLATED'), new Promise(f => setTimeout(f, 2000))]);
+// A página perguntaria "quer mesmo sair?" É o que fazem as que têm um envio no meio, um desenho ou um texto por salvar.
+// O descarte pedido por extensão pula essa pergunta, então ela é feita aqui, com um evento igual ao do navegador.
+// Só vem depois que nada digitado apareceu: há páginas que se desmontam ao receber este aviso.
+// Um envio em página que não pergunta nada continua sem proteção: daqui não dá para saber que ele existe.
+function perguntaria() {
+  const e = document.createEvent('BeforeUnloadEvent');
+  e.initEvent('beforeunload', false, true);
+  window.dispatchEvent(e);
+  return e.defaultPrevented || !!e.returnValue;
+}
+
+// Só vale o "não" de todos os quadros, e a tempo. Na dúvida, a aba fica acordada.
+async function nenhum(id, func) {
+  const r = await Promise.race([roda(id, func, [], 'ISOLATED'), new Promise(f => setTimeout(f, 2000))]);
   return !!r?.some(q => q.frameId === 0) && r.every(q => q.result === false);
 }
+
+// As que perguntariam ao sair, pela hora do último uso. Há páginas que se desmontam a cada aviso de saída: ele só se repete
+// se a pessoa voltar à aba, ou depois de uma hora, quando um envio já pode ter acabado.
+const perguntou = new Map();
+const serve = (t, v, min) => parada(t, v, min) && perguntou.get(t.id) !== t.lastAccessed;
 
 // Conta sem abrir as páginas, para ser barato: é o máximo que pode dormir. As que têm algo digitado só aparecem na hora.
 async function conta(min) {
   const v = await guardados(), todas = await chrome.tabs.query({});
-  porta?.postMessage(['paradas', todas.filter(t => parada(t, v, min)).length, todas.filter(acordada).length].join('\n'));
+  porta?.postMessage(['paradas', todas.filter(t => serve(t, v, min)).length, todas.filter(acordada).length].join('\n'));
 }
 
 async function descansa(min) {
   const v = await guardados();
-  const fila = (await chrome.tabs.query({})).filter(t => parada(t, v, min));
+  const fila = (await chrome.tabs.query({})).filter(t => serve(t, v, min));
   let n = 0;
   // De poucas em poucas, para o navegador não engasgar.
-  while (fila.length) await Promise.all(fila.splice(0, 4).map(async ({ id }) => {
-    if (!await livre(id)) return;
+  while (fila.length) await Promise.all(fila.splice(0, 4).map(async ({ id, lastAccessed }) => {
     // A pessoa pode ter voltado à aba enquanto a página era olhada.
-    const t = await chrome.tabs.get(id).catch(() => null);
-    if (!t || !parada(t, await guardados(), min)) return;
+    const segue = async () => { const t = await chrome.tabs.get(id).catch(() => null); return !!t && parada(t, await guardados(), min); };
+    if (!await nenhum(id, digitada) || !await segue()) return;
+    if (!await nenhum(id, perguntaria)) { perguntou.set(id, lastAccessed); setTimeout(() => perguntou.delete(id), 3600000); return; }
+    if (!await segue()) return;
     if ((await chrome.tabs.discard(id).catch(() => null))?.discarded) n++;
   }));
   porta?.postMessage('descanso\n' + n);
@@ -142,7 +160,6 @@ function logo() { clearTimeout(espera); espera = setTimeout(lista, 200); }
 async function recebe(msg) {
   const [o, a, b] = String(msg).split(' ');
   if (o === 'lista') return logo();
-  if (o === 'diag') return porta?.postMessage('diag\n' + JSON.stringify(await diagnostica(Number(a)), null, 1));
   if (o === 'conta' || o === 'descansa') return /^\d+$/.test(a) ? (o === 'conta' ? conta : descansa)(Number(a)) : undefined;
   const id = Number(a), n = Number(b);
   if (!Number.isInteger(id) || !Number.isFinite(n)) return;
@@ -172,20 +189,41 @@ function conecta() {
 
 chrome.tabs.onUpdated.addListener(async (id, m) => {
   conecta();
-  if (m.status === 'complete') {
+  // No começo, para não tocar a 100% enquanto carrega (há página que nunca termina); no fim, para pegar o que veio depois.
+  if (m.status === 'loading' || m.status === 'complete') {
     const v = await guardados();
     if (id in v) aplica(id, v[id]);
   }
   if ('audible' in m || 'mutedInfo' in m || 'title' in m || 'url' in m) logo();
 });
 chrome.tabs.onRemoved.addListener(async id => {
+  perguntou.delete(id);
   const v = await guardados();
   if (id in v) { delete v[id]; await guarda(v); }
+  logo();
+});
+// Quando o próprio Chrome tira uma aba da memória, ela pode voltar com outro número.
+chrome.tabs.onReplaced.addListener(async (novo, antigo) => {
+  const { v = {}, ouvidas = {} } = await chrome.storage.session.get(['v', 'ouvidas']);
+  if (!(antigo in v || antigo in ouvidas)) return;
+  for (const o of [v, ouvidas]) if (antigo in o) { o[novo] = o[antigo]; delete o[antigo]; }
+  await chrome.storage.session.set({ v, ouvidas });
   logo();
 });
 chrome.runtime.onStartup.addListener(conecta);
 chrome.runtime.onInstalled.addListener(async () => {
   conecta();
-  for (const t of await chrome.tabs.query({})) roda(t.id, desligaAntiga, [], 'ISOLATED');
+  const abas = await chrome.tabs.query({});
+  for (const t of abas) roda(t.id, desligaAntiga, [], 'ISOLATED');
+  // Recarregar a extensão apaga os volumes guardados, mas as páginas abertas continuam baixas: o número volta delas, para a
+  // próxima página da mesma aba não tocar a 100%. Uma aba travada não responde, e não pode segurar as outras.
+  const lidos = await Promise.all(abas.map(t => Promise.race([roda(t.id, () => window[Symbol.for('pc-island')]?.fator), new Promise(f => setTimeout(f, 2000))])));
+  const v = await guardados();
+  abas.forEach(({ id }, i) => {
+    const f = lidos[i]?.find(q => q.frameId === 0)?.result;
+    if (typeof f === 'number' && f >= 0 && f < 1 && !(id in v)) v[id] = Math.round(f * 100);
+  });
+  await guarda(v);
+  logo();
 });
 conecta();

@@ -26,7 +26,7 @@ dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
 | `src/processos.rs` | Lista de processos (só com a ilha aberta ou num alerta) |
 | `src/trabalho.rs` | Encerrar apps e ações do WSL, fora da interface |
 | `src/config.rs` | Preferências em `%APPDATA%\pc-island\config.txt` |
-| `src/som.rs` | Volume geral, por app e dispositivos padrão (só com a tela Som aberta) |
+| `src/som.rs` | Volume geral, por app e dispositivos padrão, com a tela Som aberta; e o mudo do microfone, sempre, inclusive no fone que chega depois (`%LOCALAPPDATA%\PC Island\calados.txt`) |
 | `src/abas.rs` | Volume por aba: ponte entre a extensão do navegador e a ilha |
 | `extensao/` | A extensão. Vai embutida no executável, que a grava em `%LOCALAPPDATA%\PC Island\extensao` |
 | `src/tema.rs` | Temas e cor de destaque, com teste de contraste em todas as combinações |
@@ -38,11 +38,12 @@ dentro do WSL, parar o WSL pela ilha derruba o acesso ao próprio arquivo.
 | `src/limites.rs` | Limites de uso do Claude, de todas as contas: pergunta ao Claude Code (`usage_report`, experimental) e lê o `.claude.json` dele |
 | `src/picos.rs` | Picos de processador e memória e quem os causou, guardados em `%LOCALAPPDATA%\PC Island\picos.txt` |
 | `src/acordado.rs` | Não deixa o PC dormir enquanto uma sessão do Claude trabalha |
-| `src/monitor.rs` | Telas ligadas, procurar telas, reiniciar o vídeo e placa que não iniciou |
+| `src/monitor.rs` | Telas ligadas, procurar telas, reiniciar o vídeo e placa de vídeo que falhou |
 | `src/jogo.rs` | O programa que está na frente, e se é um jogo |
 | `src/atualiza.rs` | Versão nova: busca no GitHub, confere o SHA-256 e troca o executável |
 | `src/json.rs` | Leitor de JSON que guarda a posição de cada valor, para editar um arquivo sem reescrevê-lo |
 | `src/foco.rs` | Pomodoro e lembretes: só as contas de tempo |
+| `src/avisos.rs` | Quanto um aviso fica na tela, e a espera quando não há ninguém no PC |
 | `src/posicao.rs` | Lugar da ilha, arrasto e encaixe nas bordas (com testes: `cargo test`) |
 | `src/inicio.rs` | Iniciar com o Windows (chave Run do usuário) |
 | `testes/` | Roteiro de cliques, teste do mouse e medição |

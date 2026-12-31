@@ -5,7 +5,7 @@ use crate::config::{LEMBRETES_MAX, TAMANHOS};
 use crate::foco::{Fase, Quando, CICLOS};
 use crate::posicao::{lado, presa, Lado, Presa};
 use crate::tema::*;
-use crate::trabalho::Por;
+use crate::trabalho::{frase_wsl, Por};
 use crate::claude::Estado;
 use crate::servicos::{tempo, Lado as De, Parar};
 use crate::{num, App, TipoAlerta, Versao, Vista, Wsl, HIST, TELAS, faixa};
@@ -223,7 +223,7 @@ impl Quadro<'_> {
 }
 
 impl App {
-    fn recursos(&self) -> Vec<usize> { (0..self.i_apps).filter(|&i| self.mostra(true, i)).collect() }
+    fn recursos(&self) -> Vec<usize> { (0..self.i_apps).filter(|&i| self.a_vista(true, i)).collect() }
 
     pub fn tam(&self, v: Vista) -> (f32, f32) {
         let (w, h) = self.tam_vista(v);
@@ -273,7 +273,7 @@ impl App {
     fn celulas(&self) -> Vec<Celula> {
         let texto = |nome: &str, valor: String, pct: f32, larg: f32| Celula { nome: nome.into(), valor, pct, larg, ..Default::default() };
         let mut v = Vec::new();
-        for i in (0..self.itens.len()).filter(|&i| self.mostra(false, i)) {
+        for i in (0..self.itens.len()).filter(|&i| self.a_vista(false, i)) {
             let it = &self.itens[i];
             match it.chave.as_str() {
                 _ if i < self.i_apps => { let p = self.valor(i); v.push(Celula { cheio: p.round() >= self.cfg.limite as f32, ..texto(&it.curto, format!("{p:.0}"), p, 62.0) }) }
@@ -281,9 +281,9 @@ impl App {
                     let gb = match self.wsl { Wsl::Ligado(g) => format!("{} GB", num(g, 1)), Wsl::Parado => "off".into(), _ => "…".into() };
                     v.push(texto("WSL", gb, self.wsl_gb().unwrap_or(0.0) * 100.0 / self.tot.cheio.max(1.0), 86.0));
                 }
-                "limites" => if self.cfg.limites { for (n, c) in self.limites.iter().enumerate() { if let Some(p) = crate::limites::principal(c) {
-                    let nome = crate::limites::rotulo(n);
-                    v.push(Celula { cheio: p >= self.cfg.limite as f32, ..texto(&nome, format!("{p:.0}"), p, if n == 0 { 78.0 } else { 90.0 }) })
+                "limites" => if self.cfg.limites { for c in &self.limites { if let Some(p) = crate::limites::principal(c) {
+                    let nome = crate::limites::rotulo(c.n);
+                    v.push(Celula { cheio: p >= self.cfg.limite as f32, ..texto(&nome, format!("{p:.0}"), p, if c.n == 0 { 78.0 } else { 90.0 }) })
                 } } },
                 "rede" => v.push(texto("Net", taxa(self.taxa.0), 0.0, 92.0)),
                 "bateria" => if let Some(b) = self.bateria { v.push(Celula { cheio: b.pct <= 15 && !b.carregando, ..texto("Bat", format!("{}%", b.pct), b.pct as f32, 72.0) }) },
@@ -459,7 +459,7 @@ impl App {
     fn d_alerta(&self, q: &mut Quadro, w: f32) {
         let a = q.d.larg(&self.alerta.titulo, F::N15);
         q.texto(&self.alerta.titulo, F::N15, ret(17.0, 1.0, 20.0 + a, 41.0), AREIA, Em::Esq);
-        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Limite => Acao::Aba(Vista::Claude), TipoAlerta::Placa => Acao::AvisoOk, TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
+        q.zona(ret(0.0, 0.0, w, 40.0), match self.alerta.tipo { TipoAlerta::Recurso | TipoAlerta::Memoria | TipoAlerta::Liberou => Acao::Ver, TipoAlerta::Mic | TipoAlerta::Extensao => Acao::Aba(Vista::Som), TipoAlerta::Claude(_) => Acao::Aba(Vista::Claude), TipoAlerta::Servico => Acao::Aba(Vista::Servicos), TipoAlerta::Limite => Acao::Aba(Vista::Claude), TipoAlerta::Placa(_) | TipoAlerta::Resultado | TipoAlerta::Atualizada => Acao::AvisoOk, TipoAlerta::Versao => Acao::Editar, _ => Acao::Aba(Vista::Foco) });
         let mut fim = w - 6.0;
         for (s, acao, forte) in self.alerta.botoes() {
             let l = q.d.larg(s, F::T13) + 28.0;
@@ -640,9 +640,11 @@ impl App {
     fn d_limites(&self, q: &mut Quadro) {
         let mut y = 0.0;
         if self.limites.is_empty() {
-            let lendo = self.lim_em.is_none_or(|t| t.elapsed().as_secs() < 3);
-            q.texto(if lendo { "Lendo os limites…" } else { "Ainda não há limites para mostrar" }, F::T13, ret(14.0, 6.0, LARG - 14.0, 28.0), AREIA, Em::Esq);
-            q.texto("Use /usage no Claude Code do terminal para ele guardar os números", F::T12, ret(14.0, 26.0, LARG - 14.0, 46.0), NEVOA, Em::Esq);
+            // Com duas ou três contas a leitura passa de uns segundos: enquanto não volta, não há o que mandar a pessoa fazer.
+            if self.lim_lendo.is_some() || self.lim_em.is_none() { q.texto("Lendo os limites…", F::T13, ret(14.0, 0.0, LARG - 14.0, CLAUDE), AREIA, Em::Esq) } else {
+                q.texto("Ainda não há limites para mostrar", F::T13, ret(14.0, 6.0, LARG - 14.0, 28.0), AREIA, Em::Esq);
+                q.texto("Use /usage no Claude Code do terminal para ele guardar os números", F::T12, ret(14.0, 26.0, LARG - 14.0, 46.0), NEVOA, Em::Esq);
+            }
             y = CLAUDE;
         }
         let folga = crate::limites::mais_folga(&self.limites).filter(|&i| crate::limites::hoje() - self.limites[i].lido <= 3600);
@@ -652,7 +654,7 @@ impl App {
             let ha = if c.limites.is_empty() { String::new() } else if s < 60 { "lido agora".into() } else { format!("lido há {}", tempo(s)) };
             let w = q.d.larg(&ha, F::T12) + 2.0;
             q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 7.0, LARG - 14.0, y + 29.0), NEVOA, Em::Dir);
-            q.texto(&format!("{}: {}{}", crate::limites::rotulo(n), c.nome, if folga == Some(n) { ", com mais folga" } else { "" }), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
+            q.texto(&format!("{}: {}{}", crate::limites::rotulo(c.n), c.nome, if folga == Some(n) { ", com mais folga" } else { "" }), F::T12, ret(14.0, y + 7.0, LARG - 24.0 - w, y + 29.0), NEVOA, Em::Esq);
             y += LIM_CAB;
             if c.limites.is_empty() {
                 let abrindo = self.entrando.as_ref() == Some(&c.id);
@@ -701,8 +703,7 @@ impl App {
             q.texto(&ha, F::T12, ret(LARG - 14.0 - w, y + 6.0, LARG - 14.0, y + 28.0), NEVOA, Em::Dir);
             let nome = if s.titulo.is_empty() { s.nome.clone() } else { format!("{}: {}", s.nome, s.titulo) };
             q.texto(&nome, F::T13, ret(44.0, y + 6.0, LARG - 24.0 - w, y + 28.0), AREIA, Em::Esq);
-            let texto = match s.estado { Estado::Trabalha => "Trabalhando", Estado::Fim if s.texto.is_empty() => "Terminou", _ => &s.texto };
-            q.texto(texto, F::T12, ret(44.0, y + 25.0, LARG - 14.0, y + 45.0), NEVOA, Em::Esq);
+            q.texto(s.linha(), F::T12, ret(44.0, y + 25.0, LARG - 14.0, y + 45.0), NEVOA, Em::Esq);
         }
     }
 
@@ -935,9 +936,9 @@ impl App {
     /// No lugar dos apps: o que pesou nos últimos dias, do mais novo para o mais velho.
     fn d_picos(&self, q: &mut Quadro, y: f32) {
         let v = self.picos.lista();
-        let s = if v.len() > PICOS_MAX { format!("O que pesou, {} a {} de {}", self.rola_picos + 1, self.rola_picos + PICOS_MAX, v.len()) } else { "O que pesou nos últimos 7 dias".into() };
-        q.botao(LARG - 8.0, y + 18.0, "Ver apps", false, Some(Acao::VerPicos));
-        q.texto(&s, F::T12, ret(14.0, y + 7.0, LARG - 100.0, y + 29.0), NEVOA, Em::Esq);
+        let s = if !self.aviso.is_empty() { self.aviso.clone() } else if v.len() > PICOS_MAX { format!("O que pesou, {} a {} de {}", self.rola_picos + 1, self.rola_picos + PICOS_MAX, v.len()) } else { "O que pesou nos últimos 7 dias".into() };
+        let e = q.botao(LARG - 8.0, y + 18.0, "Ver apps", false, Some(Acao::VerPicos));
+        q.texto(&s, F::T12, ret(14.0, y + 7.0, e, y + 29.0), NEVOA, Em::Esq);
         let y = y + CAB;
         if v.is_empty() {
             q.texto("Nenhum pico até agora", F::T13, ret(14.0, y + 6.0, LARG - 14.0, y + 28.0), AREIA, Em::Esq);
@@ -1003,8 +1004,8 @@ impl App {
             match &self.wsl {
                 Wsl::Ligado(g) => {
                     let e = q.botao(dir, m, "Parar", false, Some(Acao::WslPara));
-                    if *g > 2.0 { q.botao(e, m, "Liberar cache", false, Some(Acao::WslLibera)); }
-                    ("WSL ligado".into(), format!("{distro}, {} GB de memória", num(*g, 1)))
+                    let e = if *g > 2.0 { q.botao(e, m, "Liberar cache", false, Some(Acao::WslLibera)) } else { e };
+                    ("WSL ligado".into(), frase_wsl(distro, *g, self.wsl_cpu.filter(|_| self.rec == 0), |s| q.d.larg(s, F::T12) <= e.min(310.0) - 14.0))
                 }
                 Wsl::Parado => { q.botao(dir, m, "Iniciar", false, Some(Acao::WslInicia)); ("WSL parado".into(), format!("{distro}, sem usar memória")) }
                 Wsl::Lendo => ("WSL".into(), distro.into()),
@@ -1216,12 +1217,14 @@ impl App {
         y += 39.0;
         q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
         let m = y + 20.0;
-        if self.conf_video {
+        // Com uma placa falhando, reiniciar o vídeo pode derrubar o PC.
+        let falhou = crate::monitor::falhou().is_some();
+        if self.conf_video && !falhou {
             let e = q.botao(LARG - 8.0, m, "Reiniciar", true, Some(Acao::VideoSim));
             let e = q.botao(e, m, "Cancelar", false, Some(Acao::VideoNao));
             q.texto("As telas piscam por uns segundos", F::T13, ret(14.0, y + 1.0, e, y + 39.0), AREIA, Em::Esq);
         } else {
-            let e = q.botao(LARG - 8.0, m, "Reiniciar o vídeo", false, Some(Acao::Video));
+            let e = if falhou { LARG - 8.0 } else { q.botao(LARG - 8.0, m, "Reiniciar o vídeo", false, Some(Acao::Video)) };
             let e = q.botao(e, m, "Procurar telas", false, Some(Acao::Telas));
             q.texto("Monitor sem imagem", F::T13, ret(14.0, y + 1.0, e, y + 39.0), AREIA, Em::Esq);
         }
@@ -1235,7 +1238,8 @@ impl App {
         q.caixa(ret(0.0, y, LARG, y + 1.0), LINHA, 1.0);
         let m = y + 20.0;
         let (s, a) = match &self.versao { Versao::Nova(n) => (format!("Atualizar para {}", n.versao), Some(Acao::Atualiza)), Versao::Baixando(_) => ("Atualizando…".into(), None), Versao::Procurando => ("Procurando…".into(), None), _ => ("Procurar versão nova".into(), Some(Acao::Procura)) };
-        let e = q.botao(LARG - 8.0, m, &s, matches!(self.versao, Versao::Nova(_)), a);
+        // Um aviso comprido fica com a linha toda pelos segundos em que aparece.
+        let e = if q.d.larg(&self.aviso, F::T13) > LARG - 8.0 - q.d.larg(&s, F::T12) - 43.0 { LARG - 14.0 } else { q.botao(LARG - 8.0, m, &s, matches!(self.versao, Versao::Nova(_)), a) };
         // Avisos rápidos das opções acima também aparecem aqui, a única linha com espaço sobrando.
         q.texto(&if self.aviso.is_empty() { format!("Versão {}", crate::atualiza::VERSAO) } else { self.aviso.clone() }, F::T13, ret(14.0, y + 1.0, e, y + 39.0), AREIA, Em::Esq);
         y += 39.0;
@@ -1243,5 +1247,20 @@ impl App {
         let m = y + 24.0;
         q.botao(LARG - 8.0, m, "Pronto", true, Some(Acao::Pronto));
         q.botao(14.0 + q.d.larg("Fechar o app", F::T12) + 21.0, m, "Fechar o app", false, Some(Acao::Sair));
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    /// Mede com as fontes deste PC, sem abrir janela. Não roda sozinho.
+    #[test]
+    #[ignore]
+    fn textos_da_placa_cabem() {
+        let d = Desenho::novo(1.0).unwrap();
+        let s = "RTX 5070 Ti falhou: salve tudo e reinicie com ela ligada";
+        println!("LARGURA {} de {}; botão {}", d.larg(s, F::T13), LARG - 28.0, d.larg("Procurar versão nova", F::T12) + 21.0);
+        println!("AVISO {}", d.larg("RTX 5070 Ti está falhando", F::N15) + d.larg("Salve tudo e reinicie. Não mexa no cabo", F::T13) + 48.0 + d.larg("Ok", F::T13) + 34.0);
+        assert!(d.larg(s, F::T13) <= LARG - 28.0);
     }
 }
